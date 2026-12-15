@@ -30,6 +30,18 @@
  * brokers and are not assumed by an agent role). A vend whose declared permissions produce no policy
  * statement (an integration-only request) is refused with a clear error
  * instead of assuming a role that holds nothing.
+ *
+ * CIT-826 (D20 option C): a declared integration that is a capability broker
+ * (an AWS_LAMBDA row naming a `citadel-cap-<name>-<env>` function of this
+ * account, no secret) adds one `lambda:InvokeFunctionUrl` statement on that
+ * function to the agent's role and session policy, after the organisation
+ * checks. The function URL is read here and returned with the vend, so the
+ * worker can pass it to the agent child. The ARNs come from the rows, never
+ * from the request. A broker integration that is not CONFIGURED, TESTED or
+ * CONNECTED, or whose function has no IAM-authenticated URL, refuses the
+ * whole vend. No role is assumed and no credential is added to the child: the
+ * child signs with the session it already has, and the broker authorises that
+ * session by the agent's own record (backend/src/capabilities/agent-store.ts).
  */
 
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
@@ -38,7 +50,16 @@ import {
   GetCommand,
   QueryCommand,
 } from "@aws-sdk/lib-dynamodb";
+import {
+  GetFunctionUrlConfigCommand,
+  LambdaClient,
+} from "@aws-sdk/client-lambda";
 import { PolicyManager } from "../utils/policy-manager";
+import {
+  CAPABILITY_BROKER_PREFIX,
+  capabilityBrokerArn,
+  isBrokerIntegrationRow,
+} from "../utils/integration-role";
 import type { RoleTagInput } from "../utils/policy-manager";
 import {
   computeAgentPolicies,
@@ -49,6 +70,7 @@ import { sessionPolicyRefusal } from "../utils/session-policy";
 
 const policyManager = new PolicyManager();
 const dynamodb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+let lambdaClient: LambdaClient | undefined;
 
 const AGENT_CONFIG_TABLE = process.env.AGENT_CONFIG_TABLE || "";
 const DATASTORES_TABLE = process.env.DATASTORES_TABLE || "";
@@ -74,6 +96,17 @@ interface VendCredentialsResult {
   error?: string;
   /** Present and true only when a retry may succeed (transient catalog read error). */
   retryable?: boolean;
+  /**
+   * The capability brokers the agent may call (CIT-826): the integration, the
+   * capability name and the function URL. Absent when there are none.
+   */
+  capabilityBrokers?: CapabilityBrokerGrant[];
+}
+
+export interface CapabilityBrokerGrant {
+  integrationId: string;
+  capability: string;
+  url: string;
 }
 
 /**
@@ -219,9 +252,10 @@ async function getDataStoreOrgId(dataStoreId: string): Promise<string | null> {
   return typeof orgId === "string" && orgId ? orgId : null;
 }
 
-async function getIntegrationOrgId(
+/** The stored row of an integration id, or null when there is none. */
+async function getIntegrationRow(
   integrationId: string,
-): Promise<string | null> {
+): Promise<Record<string, unknown> | null> {
   if (!INTEGRATIONS_TABLE) return null;
   const result = await dynamodb.send(
     new QueryCommand({
@@ -231,8 +265,7 @@ async function getIntegrationOrgId(
       ExpressionAttributeValues: { ":id": integrationId },
     }),
   );
-  const orgId = result.Items?.[0]?.orgId;
-  return typeof orgId === "string" && orgId ? orgId : null;
+  return (result.Items?.[0] as Record<string, unknown> | undefined) ?? null;
 }
 
 /**
@@ -246,7 +279,7 @@ async function assertSameOrgOrThrow(
   agentId: string,
   requestOrg: string,
   permissions: AgentPermissions,
-): Promise<void> {
+): Promise<Map<string, Record<string, unknown>>> {
   const agentOrgId = await getAgentOrgId(agentId);
   if (!agentOrgId || agentOrgId !== requestOrg) {
     throw new OrgScopeError(
@@ -263,15 +296,103 @@ async function assertSameOrgOrThrow(
     }
   }
 
+  const rows = new Map<string, Record<string, unknown>>();
   for (const intId of permissions.integrations ?? []) {
-    const intOrgId = await getIntegrationOrgId(intId);
-    if (!intOrgId || intOrgId !== requestOrg) {
+    const row = await getIntegrationRow(intId);
+    const intOrgId = row?.orgId;
+    if (!row || typeof intOrgId !== "string" || intOrgId !== requestOrg) {
       throw new OrgScopeError(
         `Integration ${intId} could not be resolved to request org ${requestOrg}`,
       );
     }
+    rows.set(intId, row);
   }
+  return rows;
 }
+
+/** Statuses of a broker integration that may be called (as the broker's own check). */
+const BROKER_USABLE_STATUSES: readonly string[] = [
+  "CONFIGURED",
+  "TESTED",
+  "CONNECTED",
+];
+
+const FUNCTION_URL_RE =
+  /^https:\/\/[a-z0-9]{32}\.lambda-url\.[a-z]{2}(?:-[a-z]+)+-[0-9]{1,2}\.on\.aws\/?$/;
+
+/**
+ * Resolves the declared integrations that are capability brokers (CIT-826).
+ * Runs after the organisation checks, on rows of the request's organisation.
+ * An integration that is not a broker adds nothing. A broker integration that
+ * cannot be called, or whose function has no IAM-authenticated URL, refuses
+ * the whole vend (a `BrokerVendRefusal`, never retried).
+ */
+async function resolveBrokers(
+  rows: Map<string, Record<string, unknown>>,
+  accountId: string,
+  region: string,
+): Promise<{ arns: string[]; grants: CapabilityBrokerGrant[] }> {
+  const environment = process.env.ENVIRONMENT;
+  const arns: string[] = [];
+  const grants: CapabilityBrokerGrant[] = [];
+  if (!environment) return { arns, grants };
+  const ctx = { accountId, region, environment };
+
+  for (const [integrationId, row] of rows) {
+    if (!isBrokerIntegrationRow(row, ctx)) continue;
+    const config = row.config as Record<string, unknown>;
+    const arn = capabilityBrokerArn(config.lambdaArn, ctx);
+    if (!arn) continue;
+    if (
+      typeof row.status !== "string" ||
+      !BROKER_USABLE_STATUSES.includes(row.status)
+    ) {
+      throw new BrokerVendRefusal(
+        `Vend refused: capability broker integration ${integrationId} is not usable (status ${String(row.status)}).`,
+      );
+    }
+    const functionName = arn.slice(arn.lastIndexOf(":") + 1);
+    const capability = functionName.slice(
+      CAPABILITY_BROKER_PREFIX.length,
+      functionName.length - `-${environment}`.length,
+    );
+    const url = await readFunctionUrl(functionName);
+    if (!arns.includes(arn)) arns.push(arn);
+    grants.push({ integrationId, capability, url });
+  }
+  return { arns, grants };
+}
+
+async function readFunctionUrl(functionName: string): Promise<string> {
+  lambdaClient ??= new LambdaClient({});
+  let answer: { FunctionUrl?: string; AuthType?: string };
+  try {
+    answer = await lambdaClient.send(
+      new GetFunctionUrlConfigCommand({ FunctionName: functionName }),
+    );
+  } catch (err) {
+    console.error("Failed to read the function URL of a capability broker", {
+      functionName,
+      error: err instanceof Error ? err.name : "unknown",
+    });
+    throw new BrokerVendRefusal(
+      `Vend refused: the function URL of ${functionName} could not be read.`,
+    );
+  }
+  if (
+    answer?.AuthType !== "AWS_IAM" ||
+    typeof answer.FunctionUrl !== "string" ||
+    !FUNCTION_URL_RE.test(answer.FunctionUrl)
+  ) {
+    throw new BrokerVendRefusal(
+      `Vend refused: ${functionName} has no IAM-authenticated function URL.`,
+    );
+  }
+  return answer.FunctionUrl;
+}
+
+/** A refusal of the vend because a declared broker cannot be called. */
+class BrokerVendRefusal extends Error {}
 
 export async function handler(
   event: VendCredentialsEvent,
@@ -306,16 +427,28 @@ export async function handler(
   }
 
   try {
-    await assertSameOrgOrThrow(agentId, org, requiredPermissions);
+    const integrationRows = await assertSameOrgOrThrow(
+      agentId,
+      org,
+      requiredPermissions,
+    );
 
     const { accountId, region } = await policyManager.getAccountContext();
 
     // CIT-626: caller-supplied modelResources are never trusted. Copy the
     // declared permissions, drop modelResources, and rebuild the Bedrock
     // resources from the enabled model catalog only (fail closed).
-    const { modelResources: _ignoredModelResources, ...declared } =
-      requiredPermissions;
+    // CIT-826: the same for capabilityBrokerArns, which come from the rows.
+    const {
+      modelResources: _ignoredModelResources,
+      capabilityBrokerArns: _ignoredBrokerArns,
+      ...declared
+    } = requiredPermissions;
     const policiesPermissions: AgentPermissions = { ...declared };
+    const brokers = await resolveBrokers(integrationRows, accountId, region);
+    if (brokers.arns.length > 0) {
+      policiesPermissions.capabilityBrokerArns = brokers.arns;
+    }
     if (declared.models && declared.models.length > 0) {
       policiesPermissions.modelResources = await resolveModelResources(
         declared.models,
@@ -334,10 +467,10 @@ export async function handler(
     if (policies.length === 0) {
       const reason =
         "Vend refused: the declared permissions grant nothing. Integrations " +
-        "have no scoped credential role an agent can assume (no agent role " +
-        "may assume a citadel-int role), so an " +
-        "integration-only request cannot receive credentials; declare a " +
-        "model or datastore, or set credentialMode to none.";
+        "other than capability brokers have no scoped credential role an " +
+        "agent can assume (no agent role may assume a citadel-int role), so " +
+        "such an integration-only request cannot receive credentials; " +
+        "declare a model or datastore, or set credentialMode to none.";
       console.error("Failed to vend agent credentials: empty policy set", {
         agentId,
         org,
@@ -401,8 +534,19 @@ export async function handler(
         secretAccessKey: credentials.secretAccessKey,
         sessionToken: credentials.sessionToken,
       },
+      ...(brokers.grants.length > 0
+        ? { capabilityBrokers: brokers.grants }
+        : {}),
     };
   } catch (error: unknown) {
+    if (error instanceof BrokerVendRefusal) {
+      console.error("Failed to vend agent credentials: broker refusal", {
+        agentId,
+        org,
+        error: error.message,
+      });
+      return { credentials: null, error: error.message };
+    }
     if (error instanceof ModelVendRefusal) {
       console.error("Failed to vend agent credentials: model refusal", {
         agentId,

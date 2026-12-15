@@ -38,7 +38,7 @@ Steps 1 and 2 touch nothing. Step 3 reads only the platform's own data store tab
 
 | Limit                                                                           | Value                                     | When it is exceeded                         |
 | ------------------------------------------------------------------------------- | ----------------------------------------- | ------------------------------------------- |
-| Calls per integration                                                           | 20 a minute, 1000 a day                   | 429 `rate_limited`, `daily_cap` (framework) |
+| Calls per integration (one agent: half of this, CIT-826)                        | 20 a minute, 1000 a day                   | 429 `rate_limited`, `daily_cap` (framework) |
 | Object size                                                                     | 4 MiB                                     | 413 `object_too_large`                      |
 | Sheets                                                                          | 20                                        | 422 `too_many_sheets`                       |
 | Rows (all sheets together; empty rows between data count, trailing ones do not) | 5000                                      | 422 `too_many_rows`                         |
@@ -99,7 +99,7 @@ Nothing here changes an existing role. The order, per environment:
 
 ## Operating it
 
-Register an `AWS_LAMBDA` integration whose Lambda Function ARN names `citadel-cap-docparse-<environment>` (see [INTEGRATION_SETUP.md](INTEGRATION_SETUP.md)); the integration role of CIT-782 then lets its agents call the function URL. The integration needs no configuration keys for this broker. The URL is the stack output `CapDocparseCapDocparseBrokerUrl...` of the arbiter stack.
+Register an `AWS_LAMBDA` integration whose Lambda Function ARN names `citadel-cap-docparse-<environment>` (see [INTEGRATION_SETUP.md](INTEGRATION_SETUP.md)); an agent that declares that integration in its `requiredPermissions.integrations` then calls the broker with `call_capability("docparse", {"source": "s3://<bucket>/<key>"})` from `common.capabilities` (CIT-826): the credential vender adds the function URL to the agent's session, and the broker authorises the call by the agent's own record (see [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md#calling-a-broker-from-agent-code-cit-784-cit-826)). The integration needs no configuration keys for this broker. The URL is the stack output `CapDocparseCapDocparseBrokerUrl...` of the arbiter stack.
 
 ## Where the code is
 

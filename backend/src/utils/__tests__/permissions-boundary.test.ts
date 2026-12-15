@@ -155,12 +155,13 @@ describe.each(BOUNDARY_FAMILIES)("%s boundary document", (family) => {
 describe("agent boundary", () => {
   const doc = docOf("agent");
 
-  test("allows model invocation and assuming only this account's ds roles", () => {
+  test("allows model invocation, assuming only this account's ds roles and calling a capability broker URL (CIT-826)", () => {
     const actions = allows(doc).flatMap((s) => s.Action);
     expect(actions.sort()).toEqual(
       [
         "bedrock:InvokeModel",
         "bedrock:InvokeModelWithResponseStream",
+        "lambda:InvokeFunctionUrl",
         "sts:AssumeRole",
       ].sort(),
     );
@@ -168,6 +169,31 @@ describe("agent boundary", () => {
     expect(assume?.Resource).toEqual([
       `arn:aws:iam::${ACCOUNT}:role/${BOUNDARY_ROLE_PREFIX.datastore}*`,
     ]);
+  });
+
+  test("CIT-826: an agent role may call the URL of a citadel-cap function of this account and no other function", () => {
+    const url = (arn: string) =>
+      boundaryPermits(doc, "lambda:InvokeFunctionUrl", arn);
+    expect(
+      url(`arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-cap-docparse-dev`),
+    ).toBe(true);
+    for (const arn of [
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-worker-wrapper-dev`,
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:other-citadel-cap-x`,
+      `arn:aws:lambda:${REGION}:999999999999:function:citadel-cap-docparse-dev`,
+      `arn:aws:lambda:us-east-1:${ACCOUNT}:function:citadel-cap-docparse-dev`,
+    ]) {
+      expect(url(arn)).toBe(false);
+    }
+  });
+
+  test("CIT-826: the boundary grants no lambda:InvokeFunction to an agent role, on a broker or anything else", () => {
+    for (const arn of [
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-cap-docparse-dev`,
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:anything`,
+    ]) {
+      expect(boundaryPermits(doc, "lambda:InvokeFunction", arn)).toBe(false);
+    }
   });
 
   test("denies sts for every resource except the datastore role family", () => {
@@ -302,17 +328,26 @@ describe("integration boundary and capability brokers (CIT-782)", () => {
     ]);
   });
 
-  test.each(["agent", "datastore"] as const)(
-    "the %s boundary allows no lambda action",
-    (family) => {
-      expect(
-        boundaryPermits(docOf(family), "lambda:InvokeFunctionUrl", broker),
-      ).toBe(false);
-      expect(
-        boundaryPermits(docOf(family), "lambda:InvokeFunction", broker),
-      ).toBe(false);
-    },
-  );
+  test("the datastore boundary allows no lambda action", () => {
+    expect(
+      boundaryPermits(docOf("datastore"), "lambda:InvokeFunctionUrl", broker),
+    ).toBe(false);
+    expect(
+      boundaryPermits(docOf("datastore"), "lambda:InvokeFunction", broker),
+    ).toBe(false);
+  });
+
+  // CIT-826 reverses the URL half of the former agent rule: an agent session
+  // may call a broker's URL (see "agent boundary"). It still may not invoke the
+  // function directly, which would hand the broker a forged request context.
+  test("the agent boundary allows the broker URL and not a direct invoke", () => {
+    expect(
+      boundaryPermits(docOf("agent"), "lambda:InvokeFunctionUrl", broker),
+    ).toBe(true);
+    expect(
+      boundaryPermits(docOf("agent"), "lambda:InvokeFunction", broker),
+    ).toBe(false);
+  });
 
   test("the integration boundary still denies every sts action and the control plane", () => {
     const sids = denies(docOf("integration")).map((s) => s.Sid);

@@ -277,7 +277,7 @@ Execute custom business logic via Lambda functions as MCP tools.
 **Required IAM Permissions:**
 - `lambda:InvokeFunction` - To invoke the Lambda function
 
-**Capability brokers (a broker integration):** when the Lambda Function ARN names a platform capability broker (a function called `citadel-cap-<name>-<environment>` in the platform account, region and environment), the integration is a broker integration. Brokers are called through their own function URL with a signed request, never through the AgentCore gateway, so a broker integration skips the gateway path:
+**Capability brokers (a broker integration):** when the Lambda Function ARN names a platform capability broker (a function called `citadel-cap-<name>-<environment>` in the platform account, region and environment), the integration is a broker integration. Brokers are called through their own function URL with a signed request, never through the AgentCore gateway, so a broker integration skips the gateway path. An agent calls a broker once it declares the integration in its `requiredPermissions.integrations` (CIT-826; see [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md#calling-a-broker-from-agent-code-cit-784-cit-826)):
 
 - It needs only `config.lambdaArn` and the broker's own keys (below). It takes no execution role, no tool schema and no region. The `credentials` argument is required by the GraphQL schema, so send `{}`; anything sent in it is not stored.
 - Citadel creates no secret, no SSM parameters and no gateway target, and emits no `integration.connect.requested` event. The row starts `CONFIGURED`, which a broker already accepts.
