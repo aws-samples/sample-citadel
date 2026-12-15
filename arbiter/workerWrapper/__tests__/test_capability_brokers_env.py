@@ -112,7 +112,8 @@ class TestBuildSubprocessEnv:
 
 
 def _brokers_vend(brokers):
-    def fake(agent_name, required_permissions, app_id=None, org_id=None, brokers_sink=None):
+    def fake(agent_name, required_permissions, app_id=None, org_id=None, brokers_sink=None,
+             ledger_broker=False, ledger_sink=None):
         if brokers_sink is not None:
             brokers_sink.extend(brokers)
         return dict(CREDS)

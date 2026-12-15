@@ -69,6 +69,10 @@ import {
 import type { PythonFunctionProps } from "@aws-cdk/aws-lambda-python-alpha";
 import { wireLiveMembershipReads } from "./live-membership";
 import { DocparseCapability } from "./docparse-capability";
+import {
+  smokeMarkerTableName,
+  toolLedgerBrokerName,
+} from "../src/utils/tool-ledger-broker";
 
 // ---------------------------------------------------------------------------
 // CIT-305: PythonFunction factory that skips Docker under the flag.
@@ -1007,6 +1011,20 @@ export class ArbiterStack extends cdk.Stack {
             INTEGRATIONS_TABLE: props.integrationsTable.tableName,
           }),
           MODEL_CATALOG_TABLE: `citadel-model-catalog-${props.environment}`,
+          // CIT-834: the ledger broker (its name, not its URL: the vender adds
+          // lambda:InvokeFunctionUrl, and lambda:InvokeFunction only through the
+          // URL, on exactly this function to every session) is built here only when the executions table is
+          // wired, as the broker needs it to find the run.
+          ...(props.executionsTable && {
+            LEDGER_BROKER_FUNCTION_NAME: toolLedgerBrokerName(
+              props.environment,
+            ),
+          }),
+          // CIT-834: the seeded smoke agent's own session may put one marker
+          // row (non-production only: the table is never created in prod).
+          ...(props.environment !== "prod" && {
+            SMOKE_MARKER_TABLE_NAME: smokeMarkerTableName(props.environment),
+          }),
         },
         initialPolicy: [
           // Create a role or write its policy only with the agent boundary
@@ -1282,6 +1300,118 @@ export class ArbiterStack extends cdk.Stack {
       ]);
     }
 
+    // ------------------------------------------------------------------
+    // Tool-execution ledger broker (CIT-834).
+    // ------------------------------------------------------------------
+    // The agent child that runs agent code holds no credential for the ledger
+    // table (the credential guard scrubs the worker's role from it, CIT-812).
+    // Its idempotency hook calls this function's URL, signed with the agent's
+    // own session; the broker holds the ledger grants and builds the keys
+    // itself (arbiter/ledgerBroker/index.py). It sits behind an AWS_IAM
+    // function URL and is NOT in the `citadel-cap-` family, so no integration
+    // role can be pointed at it. It needs the executions table to find the run
+    // it authorises, so it exists only when that table is wired.
+    //
+    // Grants are the worker's own ledger grants (Put/Get/Update on the one
+    // table, no Delete/Scan/Query), the executions table's exact-key GetItem
+    // and the transaction's ConditionCheckItem (same attribute scope as the
+    // worker's), and the result-offload bucket prefix. Nothing else.
+    const toolLedgerBrokerFn = props.executionsTable
+      ? new lambda.Function(this, "ToolLedgerBroker", {
+          functionName: toolLedgerBrokerName(props.environment),
+          runtime: PYTHON_RUNTIME,
+          architecture: LAMBDA_ARCHITECTURE,
+          handler: "index.handler",
+          code: lambda.Code.fromAsset(path.join(ARBITER_ROOT, "ledgerBroker"), {
+            exclude: [...PYTHON_ASSET_EXCLUDES],
+          }),
+          // `governance` and `common` come from the shared layer.
+          layers: [catalogLayer],
+          timeout: cdk.Duration.seconds(30),
+          memorySize: 256,
+          environment: {
+            ENVIRONMENT: props.environment,
+            TOOL_EXECUTION_LEDGER_TABLE: toolExecutionLedgerTable.tableName,
+            EXECUTIONS_TABLE: props.executionsTable.tableName,
+            TOOL_RESULT_BUCKET: toolResultsBucket.bucketName,
+            TOOL_RESULT_KMS_KEY_ID: toolResultsKey.keyArn,
+          },
+        })
+      : undefined;
+    const toolLedgerBrokerUrl = toolLedgerBrokerFn?.addFunctionUrl({
+      authType: lambda.FunctionUrlAuthType.AWS_IAM,
+    });
+    if (toolLedgerBrokerFn && props.executionsTable) {
+      toolLedgerBrokerFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: [
+            "dynamodb:PutItem",
+            "dynamodb:GetItem",
+            "dynamodb:UpdateItem",
+          ],
+          resources: [toolExecutionLedgerTable.tableArn],
+        }),
+      );
+      toolLedgerBrokerFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["dynamodb:GetItem"],
+          resources: [props.executionsTable.tableArn],
+        }),
+      );
+      toolLedgerBrokerFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["dynamodb:ConditionCheckItem"],
+          resources: [props.executionsTable.tableArn],
+          conditions: {
+            "ForAllValues:StringEquals": {
+              "dynamodb:Attributes": ["nodeResults", "executionId"],
+            },
+          },
+        }),
+      );
+      toolLedgerBrokerFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["s3:PutObject", "s3:GetObject"],
+          resources: [toolResultsBucket.arnForObjects("tool-results/*")],
+        }),
+      );
+      toolResultsKey.grantEncryptDecrypt(toolLedgerBrokerFn);
+      NagSuppressions.addResourceSuppressions(
+        toolLedgerBrokerFn.role!,
+        [
+          {
+            id: "AwsSolutions-IAM4",
+            reason:
+              "The AWS-managed AWSLambdaBasicExecutionRole policy gives the " +
+              "function its log group writes, as for the other Lambdas of " +
+              "this stack.",
+            appliesTo: [
+              "Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+            ],
+          },
+          {
+            id: "AwsSolutions-IAM5",
+            reason:
+              "Offloaded tool results are written and read under the " +
+              "tool-results/ prefix of the one result bucket, under keys " +
+              "that carry the organisation and execution ids, which are not " +
+              "known at deploy time; the broker builds the key. The KMS " +
+              "grant names the one result key and its data-key actions.",
+            appliesTo: [
+              { regex: "/^Resource::.*tool-results\\/\\*$/" },
+              "Action::kms:ReEncrypt*",
+              "Action::kms:GenerateDataKey*",
+            ],
+          },
+        ],
+        true,
+      );
+    }
+
     const workerAgentWrapperLambda = makePythonFunction(
       this,
       "WorkerAgentWrapper",
@@ -1337,6 +1467,13 @@ export class ArbiterStack extends cdk.Stack {
           // idempotency hook is itself gated on per-node execution/node
           // context, so a missing key context is a back-compat no-op.
           TOOL_EXECUTION_LEDGER_TABLE: toolExecutionLedgerTable.tableName,
+          // CIT-834: the ledger broker's function URL. Configuration only: the
+          // worker keeps using the table with its own role, and passes this
+          // URL to the agent child (as CITADEL_LEDGER_BROKER_URL) when the
+          // vender confirms the child's session can call it.
+          ...(toolLedgerBrokerUrl && {
+            LEDGER_BROKER_URL: toolLedgerBrokerUrl.url,
+          }),
           // Governed single-tool-run request path (board task 10c3bf48,
           // Slice 1): per-binding execution budget for the console/testTool
           // "Run tool" direct-invoke path (tool_run_handler.py). Documented

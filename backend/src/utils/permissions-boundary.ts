@@ -14,6 +14,11 @@
  * definition of the names, the ARNs and the boundary documents.
  */
 
+import {
+  SMOKE_MARKER_TABLE_PREFIX,
+  TOOL_LEDGER_BROKER_PREFIX,
+} from "./tool-ledger-broker";
+
 export type BoundaryFamily = "agent" | "datastore" | "integration" | "import";
 
 export const BOUNDARY_FAMILIES: readonly BoundaryFamily[] = [
@@ -316,6 +321,42 @@ function agentAllowStatements(
       Action: ["lambda:InvokeFunctionUrl"],
       Resource: [`arn:aws:lambda:${region}:${acct}:function:citadel-cap-*`],
     },
+    {
+      // CIT-834: the agent child reaches the tool-execution ledger only through
+      // the ledger broker's URL, signed with this session. The broker is outside
+      // the `citadel-cap-` family, so no integration role can invoke it. The
+      // credential vender adds the grant; this is only the cap, and it names
+      // the broker family, not the ledger table.
+      Sid: "AllowToolLedgerBrokerUrlInvoke",
+      Effect: "Allow",
+      Action: ["lambda:InvokeFunctionUrl"],
+      Resource: [
+        `arn:aws:lambda:${region}:${acct}:function:${TOOL_LEDGER_BROKER_PREFIX}*`,
+      ],
+    },
+    {
+      // CIT-834: AWS requires `lambda:InvokeFunction` next to the URL action
+      // for an AWS_IAM function URL. The condition holds it to calls that come
+      // through the URL, so a direct Invoke API call stays refused.
+      Sid: "AllowToolLedgerBrokerInvokeViaUrl",
+      Effect: "Allow",
+      Action: ["lambda:InvokeFunction"],
+      Resource: [
+        `arn:aws:lambda:${region}:${acct}:function:${TOOL_LEDGER_BROKER_PREFIX}*`,
+      ],
+      Condition: { Bool: { "lambda:InvokedViaFunctionUrl": "true" } },
+    },
+    {
+      // CIT-834: the seeded smoke agent's tool writes one marker row with its
+      // own session (non-production only: the table does not exist in prod, and
+      // the vender grants it to that one agent when the table is configured).
+      Sid: "AllowSmokeMarkerPut",
+      Effect: "Allow",
+      Action: ["dynamodb:PutItem"],
+      Resource: [
+        `arn:aws:dynamodb:${region}:${acct}:table/${SMOKE_MARKER_TABLE_PREFIX}*`,
+      ],
+    },
   ];
 }
 
@@ -488,17 +529,38 @@ function iamGlob(pattern: string, value: string, caseSensitive: boolean) {
  * `resource`. A resource that itself holds a `*` (an inline policy that names
  * `table/t1/index/*`) is judged as a literal string: it is inside the boundary
  * when a boundary pattern covers that whole string.
+ *
+ * A boundary statement with a `Condition` (CIT-834: `lambda:InvokeFunction`
+ * only through a function URL) permits the pair only when the caller's own
+ * `conditions` block holds every one of its keys with the same values: a
+ * statement that carries the condition is cut by the boundary only outside it,
+ * a statement without it is cut.
  */
 export function boundaryPermits(
   doc: BoundaryDocument,
   action: string,
   resource: string,
+  conditions?: Record<string, Record<string, string>>,
 ): boolean {
   return doc.Statement.some(
     (s) =>
       s.Effect === "Allow" &&
       s.Action.some((a) => iamGlob(a, action, false)) &&
-      (s.Resource ?? []).some((r) => iamGlob(r, resource, true)),
+      (s.Resource ?? []).some((r) => iamGlob(r, resource, true)) &&
+      conditionsCovered(s.Condition, conditions),
+  );
+}
+
+function conditionsCovered(
+  required: Record<string, Record<string, string>> | undefined,
+  given: Record<string, Record<string, string>> | undefined,
+): boolean {
+  if (!required) return true;
+  if (!given) return false;
+  return Object.entries(required).every(([operator, keys]) =>
+    Object.entries(keys).every(
+      ([key, value]) => given[operator]?.[key] === value,
+    ),
   );
 }
 
@@ -506,6 +568,7 @@ export interface InlinePolicyStatement {
   readonly Effect?: string;
   readonly Action?: string | string[];
   readonly Resource?: string | string[];
+  readonly Condition?: Record<string, Record<string, string>>;
 }
 
 /**
@@ -525,7 +588,7 @@ export function pairsOutsideBoundary(
     const resources = ([] as string[]).concat(s.Resource ?? []);
     for (const action of actions) {
       for (const resource of resources) {
-        if (!boundaryPermits(doc, action, resource)) {
+        if (!boundaryPermits(doc, action, resource, s.Condition)) {
           out.push(`${action} on ${resource}`);
         }
       }

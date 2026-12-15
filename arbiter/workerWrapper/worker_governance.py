@@ -187,6 +187,10 @@ def declared_tool_identifiers(tools: Any) -> list[str]:
 #: ``common/capabilities.py`` reads the same name (a test pins both).
 CAPABILITY_BROKERS_ENV = 'CITADEL_CAPABILITY_BROKERS'
 
+#: Env var that switches the agent child's ledger steps to the ledger broker.
+#: ``governance/tool_ledger_client.py`` reads the same name (a test pins both).
+LEDGER_BROKER_URL_ENV = 'CITADEL_LEDGER_BROKER_URL'
+
 
 def build_subprocess_env(
     base_env: dict,
@@ -214,6 +218,7 @@ def build_subprocess_env(
     denied_tool_selectors: list[dict] | None = None,
     constitution_mode: str | None = None,
     capability_brokers: list[dict] | None = None,
+    ledger_broker_url: str | None = None,
 ) -> dict:
     """Build the subprocess environment with governance and config overrides.
 
@@ -264,6 +269,11 @@ def build_subprocess_env(
             Serialised to ``CITADEL_CAPABILITY_BROKERS`` for
             ``common.capabilities.call_capability``. Holds no credential and
             no role. Absent when there is none.
+
+        ledger_broker_url: Optional function URL of the tool-execution ledger
+            broker (CIT-834). Set as ``CITADEL_LEDGER_BROKER_URL`` for the
+            agent child only, which sends every ledger step of its idempotency
+            hook there. The worker's own environment never carries it.
 
     Returns:
         The augmented environment dict.
@@ -323,6 +333,10 @@ def build_subprocess_env(
         env[CAPABILITY_BROKERS_ENV] = json.dumps(
             list(capability_brokers), sort_keys=True, separators=(',', ':')
         )
+
+    # CIT-834: the child's ledger transport (see governance/tool_ledger_client.py).
+    if isinstance(ledger_broker_url, str) and ledger_broker_url:
+        env[LEDGER_BROKER_URL_ENV] = ledger_broker_url
 
     # CIT-102 Pass B: additive eval-run correlation id.
     if isinstance(eval_run_id, str) and eval_run_id:

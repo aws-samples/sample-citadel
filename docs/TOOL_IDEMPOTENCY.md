@@ -141,6 +141,94 @@ subprocess payload — so the PK prefix gives structural cross-org isolation.
 
 Worker IAM is least-privilege: `PutItem` / `GetItem` / `UpdateItem` on this one
 table only — no `DeleteItem` (release is a status transition), no `Scan`/`Query`.
+The ledger broker (next section) holds the same three actions on the same table
+for the agent child's calls; nothing else holds them.
+
+## The agent child and the ledger broker (CIT-834)
+
+The idempotency hook runs in the agent child, the process that runs agent code.
+The credential guard removes every AWS key of the worker from that process
+(`arbiter/workerWrapper/credential_guard.py`), and the session it is given
+(`credentialMode: scoped`) names no ledger table, so the child cannot write the
+ledger itself. Until CIT-834 the first tool call of every workflow node failed
+with `LedgerError: ledger fenced reserve transport error ... Unable to locate
+credentials` and the node failed before the tool ran.
+
+The child now sends each ledger step (reserve, get, finalize, release) to a
+**ledger broker**, `citadel-tool-ledger-{env}`
+(`arbiter/ledgerBroker/index.py`), a function behind an `AWS_IAM` function URL.
+It is outside the `citadel-cap-` family, so no integration role can call it.
+
+- **Switch.** The worker passes the broker's URL to the child as
+  `CITADEL_LEDGER_BROKER_URL`, only when the credential vender confirmed that the
+  child's session can call it. `governance/tool_execution_ledger.py` then sends
+  every step through `governance/tool_ledger_client.py`, one SigV4-signed request
+  signed with the session the child already holds. A value that is set but is not
+  a function URL is a ledger error, never a fallback to the table. The worker's
+  own process (`LEDGER_BROKER_URL`, a different name) and the broker never set
+  the switch, so the console "Run tool" path and the broker use the table.
+- **Session.** The vender adds two statements on exactly the broker's function to
+  every session it vends (so a concurrent vend that rewrites the agent role's one
+  inline policy cannot take them away): `lambda:InvokeFunctionUrl`, and
+  `lambda:InvokeFunction` with the condition `lambda:InvokedViaFunctionUrl` true.
+  AWS requires both in the caller's identity policy for an `AWS_IAM` function URL
+  ([urls-auth](https://docs.aws.amazon.com/lambda/latest/dg/urls-auth.html): "Starting
+  in October 2025, new function URLs will require both"); the condition keeps a
+  direct Invoke API call on the broker refused. An agent with
+  `credentialMode: none` now receives a session that holds those two statements and
+  nothing else; the worker runs it as `scoped`, and an agent that calls no tool
+  never notices. If that vend is refused or fails, the agent runs credential-less
+  as before and a tool call fails closed at the hook. The vender accepts a seeded
+  system agent (the all-organisations scope) for this ledger-only session and for
+  nothing else; an agent of another tenant is refused. The agent boundary
+  allows `lambda:InvokeFunctionUrl`, and `lambda:InvokeFunction` only with the
+  same condition, on `citadel-tool-ledger-*`, and never names the ledger table or
+  the executions table. No run has yet called a function URL with the URL action
+  alone, so the pair is taken from the AWS page above; the after-deploy run of
+  the Idempotency Smoke Workflow is the proof.
+- **What the broker decides**, in order, and refuses on anything else with a
+  status and a short code (identity and run refusals all answer the same opaque
+  403; a ledger error is a 502; nothing is a success on an error):
+  1. the caller is the assumed role `citadel-agent-<agentId>` of its own account
+     and partition, read from the signed request context; a key in the body that
+     looks like an agent or an organisation is ignored;
+  2. the execution row (strongly consistent read) names an organisation, is not
+     terminal, holds the node as `running`, and its workflow definition snapshot
+     gives that node to the signed agent exactly once (`node.agentId`);
+  3. the partition key is built by the broker from that organisation and the
+     execution id; the sort key is accepted only as the node's own positional,
+     compensation or identity key (`tool_idempotency.build_sort_key`,
+     `build_identity_sort_key`), taken apart and rebuilt, so a sibling node's
+     row can be neither written nor read; a node id that holds `#` is refused;
+  4. `reserve` needs the dispatch generation and runs the ledger's own fenced
+     transaction; a stale generation is a 409 and the child gets the ledger's
+     `StaleWorkerFencedError`. The broker offers no unfenced reserve.
+- **Results.** The broker finalizes and replays through the ledger module, so an
+  oversized result is offloaded to the result bucket by the broker and a replay
+  returns the whole result inline; the child has no S3 grant. Three limits
+  apply, and each fails the call closed: a request body over 6 MiB is refused by
+  the broker (413 `request_too_large`; Lambda's own payload limit of about 6 MB
+  applies to a request and to a response before and after the function); a
+  response over 5 MiB is replaced by a 502 `response_too_large`; and the client
+  refuses an answer over 6 MiB.
+- **What a hostile child still reaches.** The broker for its own agent's running
+  nodes: it can reserve, complete or fail any key of its own node, and it can
+  name another running execution of the same agent. For a seeded agent that
+  execution can belong to another organisation: the role `citadel-agent-<seed
+  id>` is shared by that agent's runs in every organisation, and the broker takes
+  the organisation from the execution row without comparing it with the agent's,
+  so a child that knows the id (a UUID) of another organisation's running
+  execution of the same agent can reserve, finalize or read its own agent's node
+  keys there. A tenant agent is held to its own organisation by the vend's
+  organisation check, not by the broker. The broker has no reserved concurrency,
+  so a child can also drive its invocations (cost, shared account concurrency).
+  The hook is a control for honest agent code (a child can probably skip it from
+  inside the process), and the ledger is a dedupe table, not an audit record. It
+  cannot reach another agent's rows, another table, or any credential.
+
+The seeded smoke agent keeps `credentialMode: none`. Its tool writes the marker
+row with its own session, which the vender gives `dynamodb:PutItem` on the
+smoke table for that one agent id, and only where the table exists (non-prod).
 
 ## Failure matrix
 
@@ -190,9 +278,13 @@ A dedicated, non-prod-only diagnostic fixture closes that gap:
   seeded by `backend/src/lambda/seed-blueprints/index.ts` under the same gate,
   whose one node dispatches `smoke-idempotency-agent`.
 - **Table + IAM**: `SmokeIdempotencyTable` in `backend/lib/arbiter-stack.ts`,
-  created only in non-prod. The worker's grant on it is `dynamodb:PutItem`
-  ONLY — no Get/Query/Scan/Update/Delete, no wildcard, no path to any
-  product table.
+  created only in non-prod. The grant on it is `dynamodb:PutItem` ONLY — no
+  Get/Query/Scan/Update/Delete, no wildcard, no path to any product table. The
+  smoke tool runs in the agent child, which has no worker credential, so the
+  credential vender adds that statement to the session of
+  `smoke-idempotency-agent` and no other agent (`SMOKE_MARKER_TABLE_NAME`, set
+  by the stack outside production), and the agent boundary allows `PutItem` on
+  `citadel-smoke-idempotency-*` only.
 
 ### Procedure
 
@@ -215,7 +307,11 @@ mirroring the Echo Demo Workflow worked example in
 5. **Check the `WorkerAgentWrapper` CloudWatch log group** for the one node's
    invocation. You should see the idempotency hook's reserve→execute→finalize
    pair for the `smoke_write_marker` tool call — no `StaleWorkerFencedError`,
-   no `RetryableNoExecutionError`, one `finalize_success`.
+   no `RetryableNoExecutionError`, one `finalize_success`. The hook runs in the
+   agent child, which the worker runs in the agent runner function, and its
+   steps go to the ledger broker: the **`citadel-tool-ledger-{env}` log group**
+   must hold no `refused`, `stale_worker` or `ledger_error` line for the run (the
+   broker logs refusals and errors only).
 6. **Check the tool-execution ledger table**
    (`citadel-tool-execution-ledger-{env}`) for exactly **one** row keyed by
    this execution/node/call-index/tool-name/argsHash, `status = completed`,
