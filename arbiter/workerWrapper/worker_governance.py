@@ -183,6 +183,11 @@ def declared_tool_identifiers(tools: Any) -> list[str]:
     return out
 
 
+#: Env var of the agent child that lists the capability brokers it may call.
+#: ``common/capabilities.py`` reads the same name (a test pins both).
+CAPABILITY_BROKERS_ENV = 'CITADEL_CAPABILITY_BROKERS'
+
+
 def build_subprocess_env(
     base_env: dict,
     app_config: dict | None = None,
@@ -208,6 +213,7 @@ def build_subprocess_env(
     approval_policies_enabled: bool = False,
     denied_tool_selectors: list[dict] | None = None,
     constitution_mode: str | None = None,
+    capability_brokers: list[dict] | None = None,
 ) -> dict:
     """Build the subprocess environment with governance and config overrides.
 
@@ -251,6 +257,13 @@ def build_subprocess_env(
         eval_run_id: Optional eval-run correlation id (CIT-102 Pass B) to
             stamp on every finding the layer-2 handler writes during this
             dispatch.
+
+        capability_brokers: Optional list of the capability brokers the agent
+            declares (CIT-826): ``{integrationId, capability, url}`` entries
+            that the credential vender resolved and the worker validated.
+            Serialised to ``CITADEL_CAPABILITY_BROKERS`` for
+            ``common.capabilities.call_capability``. Holds no credential and
+            no role. Absent when there is none.
 
     Returns:
         The augmented environment dict.
@@ -303,6 +316,12 @@ def build_subprocess_env(
     if denied_tool_selectors:
         env['DENIED_TOOL_SELECTORS'] = json.dumps(
             list(denied_tool_selectors), sort_keys=True, separators=(',', ':')
+        )
+
+    # CIT-826: the brokers the agent may call, for common.capabilities.
+    if capability_brokers:
+        env[CAPABILITY_BROKERS_ENV] = json.dumps(
+            list(capability_brokers), sort_keys=True, separators=(',', ':')
         )
 
     # CIT-102 Pass B: additive eval-run correlation id.

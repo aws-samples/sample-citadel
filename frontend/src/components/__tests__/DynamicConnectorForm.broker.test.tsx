@@ -113,6 +113,27 @@ describe('DynamicConnectorForm — AWS_LAMBDA broker mode', () => {
     expect(byId('brokerSettings')).not.toBeNull();
   });
 
+  it('shows no Authentication heading for a broker ARN, which has no field under it (CIT-825)', () => {
+    renderForm();
+    setValue('lambdaArn', BROKER_ARN);
+    expect(screen.queryByText('Authentication')).toBeNull();
+  });
+
+  it('keeps the Authentication heading for a customer function (CIT-825)', () => {
+    renderForm();
+    setValue('lambdaArn', CUSTOMER_ARN);
+    expect(screen.getByText('Authentication')).toBeInTheDocument();
+  });
+
+  it('shows a refused submit as an alert inside the form (CIT-828)', async () => {
+    const onSubmit = jest.fn().mockRejectedValue(new Error('The function is not a registered broker'));
+    renderForm({ onSubmit });
+    setValue('name', 'Docs');
+    setValue('lambdaArn', BROKER_ARN);
+    await submit();
+    expect(screen.getByRole('alert')).toHaveTextContent('The function is not a registered broker');
+  });
+
   it('submits a broker with only a name and the ARN: no credentials, no gateway fields', async () => {
     const { onSubmit } = renderForm();
     setValue('name', 'Docs');

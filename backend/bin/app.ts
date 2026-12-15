@@ -1255,6 +1255,30 @@ if (app.node.tryGetContext("nag") !== "false") {
     ],
   );
 
+  // IAM5 — the credential vender's one read on the platform brokers' function
+  // URLs (CIT-826). `lambda:GetFunctionUrlConfig` on citadel-cap-*-<env> names
+  // the broker functions of this account, region and environment; the
+  // wildcard is the broker name. The vender reads the URL of a broker that an
+  // agent declares and returns it with the vend. Only that function holds it,
+  // and it holds no invoke action on a broker.
+  NagSuppressions.addResourceSuppressionsByPath(
+    arbiterStack,
+    `/${arbiterStack.stackName}/AgentCredentialVender/ServiceRole/DefaultPolicy/Resource`,
+    [
+      {
+        id: "AwsSolutions-IAM5",
+        reason:
+          "lambda:GetFunctionUrlConfig on the platform capability brokers (citadel-cap-*-<environment>) in this account and region. The wildcard is the broker name; the action is a read and the credential vender holds no invoke action on them.",
+        appliesTo: [
+          {
+            regex:
+              "/^Resource::arn:aws:lambda:[a-z0-9-]+:([0-9]{12}|<AWS::AccountId>):function:citadel-cap-\\*-[a-z0-9]+$/g",
+          },
+        ],
+      },
+    ],
+  );
+
   // IAM5 — Registry ARN wildcards for AgentCore registry CRUD operations.
   //
   // appliesTo regex covers TWO token shapes for the same underlying

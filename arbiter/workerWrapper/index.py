@@ -3,6 +3,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -1695,7 +1696,41 @@ def _enforce_tool_spec_gate(
     return tool_configs
 
 
-def get_scoped_credentials(agent_name: str, required_permissions: dict, app_id: str | None = None, org_id: str | None = None) -> dict | None:
+_BROKER_INTEGRATION_RE = re.compile(
+    r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+)
+_BROKER_CAPABILITY_RE = re.compile(r'[a-z][a-z0-9-]{1,31}')
+_BROKER_URL_RE = re.compile(
+    r'https://[a-z0-9]{32}\.lambda-url\.[a-z]{2}(?:-[a-z]+)+-[0-9]{1,2}\.on\.aws/?'
+)
+
+
+def _valid_capability_brokers(raw) -> list[dict]:
+    """The well-formed entries of the vender's ``capabilityBrokers`` (CIT-826).
+
+    Each entry keeps exactly ``integrationId``, ``capability`` and ``url``, in
+    the shapes ``common.capabilities`` accepts. Anything else is dropped,
+    never repaired, and nothing but these three strings reaches the child.
+    """
+    if not isinstance(raw, list):
+        return []
+    kept = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        integration_id = entry.get('integrationId')
+        capability = entry.get('capability')
+        url = entry.get('url')
+        if (
+            isinstance(integration_id, str) and _BROKER_INTEGRATION_RE.fullmatch(integration_id)
+            and isinstance(capability, str) and _BROKER_CAPABILITY_RE.fullmatch(capability)
+            and isinstance(url, str) and _BROKER_URL_RE.fullmatch(url)
+        ):
+            kept.append({'integrationId': integration_id, 'capability': capability, 'url': url})
+    return kept
+
+
+def get_scoped_credentials(agent_name: str, required_permissions: dict, app_id: str | None = None, org_id: str | None = None, brokers_sink: list | None = None) -> dict | None:
     """
     Invoke the credential vender Lambda to get scoped IAM credentials
     for this agent based on its declared permissions.
@@ -1704,6 +1739,11 @@ def get_scoped_credentials(agent_name: str, required_permissions: dict, app_id: 
 
     ``org_id`` is the SERVER-DERIVED org carried on the Supervisor's worker
     dispatch payload (never trusted from agent/subprocess output).
+
+    ``brokers_sink`` (CIT-826) receives the capability brokers the vender
+    resolved for the agent's declared integrations, validated, so the caller
+    can pass them to the agent child. The vend adds no credential for them:
+    the broker URLs are granted to the same scoped session.
 
     PR-4 (owner decision 5750aeec: FAIL CLOSED, no grandfathering) replaces
     the former fail-OPEN contract (finding b): a vend refusal, a vend
@@ -1758,6 +1798,8 @@ def get_scoped_credentials(agent_name: str, required_permissions: dict, app_id: 
             print(f"Credential vender error: {payload['error']}")
             raise CredentialRefusal(VEND_REFUSED, agent_name)
 
+        if brokers_sink is not None:
+            brokers_sink.extend(_valid_capability_brokers(payload.get('capabilityBrokers')))
         return payload.get('credentials')
     except CredentialRefusal:
         raise
@@ -3214,10 +3256,12 @@ def _process_workflow_node(event, message_attributes=None):
                     workflow_id=msg.workflow_id,
                     org_id=_resolve_execution_org_id(msg.execution_id),
                 )
+            capability_brokers: list = []
             try:
                 scoped_credentials = None if credential_mode == 'none' else get_scoped_credentials(
                     msg.agent_id, required_permissions,
                     org_id=_resolve_execution_org_id(msg.execution_id),
+                    brokers_sink=capability_brokers,
                 )
             except CredentialRefusal as refusal:
                 # get_scoped_credentials itself raised (vend fail/refuse/
@@ -3331,6 +3375,9 @@ def _process_workflow_node(event, message_attributes=None):
                     # Approval policies (CIT-031): tells the child to run the
                     # policy gate on the snapshot's policies; unset skips it.
                     approval_policies_enabled=_approval_policies_enabled(),
+                    # CIT-826: the capability brokers the vender resolved for
+                    # the agent's declared integrations (no credential in them).
+                    capability_brokers=capability_brokers,
                 )
 
                 usage_sink: list = []
@@ -3670,9 +3717,11 @@ def process_event(event, context, message_attributes=None):
     # Vend scoped credentials based on merged permissions
     # When appId is present, use app-scoped IAM role (Req 4 AC 5)
     # Eventual consistency: binding updates are picked up on next invocation (Req 10.8)
+    capability_brokers: list = []
     try:
         scoped_credentials = None if credential_mode == 'none' else get_scoped_credentials(
             agent_name, required_permissions, app_id=app_id, org_id=org_id,
+            brokers_sink=capability_brokers,
         )
     except CredentialRefusal as refusal:
         # get_scoped_credentials itself raised (vend fail/refuse/no-org,
@@ -3754,6 +3803,9 @@ def process_event(event, context, message_attributes=None):
         # REFUSED (a gated tool never runs unapproved). Approval gating's
         # supported, grantable path is the workflow-node dispatch.
         approval_required_tools=_approval_required_tools(),
+        # CIT-826: the capability brokers the vender resolved for the agent's
+        # declared integrations (no credential in them).
+        capability_brokers=capability_brokers,
     )
 
     print("running agent in isolated subprocess...")

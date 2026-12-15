@@ -19,6 +19,14 @@ const LIB_DIR = path.resolve(__dirname, "../lib");
 // Files that define (not consume) the table + GSI are excluded.
 const EXCLUDED = new Set(["backend-stack.ts"]);
 
+// Files whose grant on the agents table is `dynamodb:GetItem` of one key and
+// nothing else: they never run the project query, so the GSI is not theirs to
+// cover. The capability broker reads the record of a signed agent by its id
+// (CIT-826). `test/capability-broker.test.ts` pins that the grant is one
+// GetItem on the table ARN, with no Query, no Scan, no write and no index, so
+// widening it would fail there.
+const GET_ITEM_ONLY = new Set(["capability-broker.ts"]);
+
 describe("structural guard — agents table GSI grant coverage", () => {
   test("every stack that hand-grants DynamoDB actions on citadel-agents also covers the GSI index", () => {
     const files = fs
@@ -28,6 +36,7 @@ describe("structural guard — agents table GSI grant coverage", () => {
 
     for (const file of files) {
       if (EXCLUDED.has(file)) continue;
+      if (GET_ITEM_ONLY.has(file)) continue;
       const content = fs.readFileSync(path.join(LIB_DIR, file), "utf8");
 
       // Does this file hand-write a DynamoDB grant on the agents table?
@@ -48,5 +57,23 @@ describe("structural guard — agents table GSI grant coverage", () => {
     }
 
     expect(violations).toEqual([]);
+  });
+});
+
+describe("structural guard — GET_ITEM_ONLY files stay GetItem-only on the agents table", () => {
+  test("capability-broker.ts grants no other dynamodb action on citadel-agents", () => {
+    const content = fs.readFileSync(
+      path.join(LIB_DIR, "capability-broker.ts"),
+      "utf8",
+    );
+    const agentTable = content.indexOf("agentConfigTableName)");
+    expect(agentTable).toBeGreaterThan(-1);
+    // The one statement that names the agents table holds one action.
+    const statement = content.slice(
+      content.lastIndexOf("new iam.PolicyStatement", agentTable),
+      agentTable + "agentConfigTableName)".length,
+    );
+    expect(statement).toContain('actions: ["dynamodb:GetItem"]');
+    expect(statement.match(/dynamodb:/g)).toHaveLength(1);
   });
 });

@@ -35,7 +35,7 @@ import { integrationServiceBackend, Integration as BackendIntegration } from "@/
 import { IntegrationCard } from "@/components/IntegrationCard";
 import { ConnectorTypeSelector } from "@/components/ConnectorTypeSelector";
 import { DynamicConnectorForm, type ConnectorFormData } from "@/components/DynamicConnectorForm";
-import { type ConnectorType, getConnectorDefinition, isBrokerFunctionArn, type IntegrationType } from "@/config/connectorRegistry";
+import { type ConnectorType, getConnectorDefinition, isBrokerFunctionArn, isBrokerIntegration, type IntegrationType } from "@/config/connectorRegistry";
 import { PageContainer } from "@/components/PageContainer";
 import { SearchInput } from "@/components/SearchInput";
 import { navigateExternal } from "@/utils/navigation";
@@ -300,22 +300,16 @@ export function Integrations() {
     }
   };
 
+  // A failure is thrown to the form, which shows it as an alert inside the open
+  // dialog. The page banner sits behind the dialog's overlay, so a message set
+  // only there is never seen (CIT-828).
   const handleAddIntegration = async (formData: ConnectorFormData) => {
-    console.log('=== handleAddIntegration START ===');
-    console.log('selectedConnectorType:', selectedConnectorType);
-    console.log('formData:', formData);
-    
     if (!selectedConnectorType) {
-      console.error('No connector type selected!');
-      return;
+      throw new Error('No connector type is selected. Close this dialog and pick a connector.');
     }
 
     if (!orgId) {
-      setMessage({
-        type: 'error',
-        text: 'Your account has no organisation; ask an admin to assign one',
-      });
-      return;
+      throw new Error('Your account has no organisation; ask an admin to assign one');
     }
     
     setActionLoading('add');
@@ -326,15 +320,11 @@ export function Integrations() {
         ...formData.config
       };
       
-      console.log('Config before processing:', config);
-      
       // Add default fields for specific connectors if needed
       if (selectedConnectorType.id === 'CONFLUENCE' || selectedConnectorType.id === 'JIRA') {
         config.spaceKeys = config.spaceKeys || [];
         config.enabledFeatures = config.enabledFeatures || [];
       }
-      
-      console.log('Config after processing:', config);
       
       const integrationInput = {
         name: formData.name,
@@ -344,13 +334,8 @@ export function Integrations() {
         credentials: formData.credentials
       };
       
-      console.log('Integration input to be sent:', integrationInput);
-      console.log('Calling createIntegration...');
-      
       const result = await integrationServiceBackend.createIntegration(integrationInput);
-      
-      console.log('createIntegration returned successfully:', result);
-      
+
       // A capability broker integration holds no credentials and is not
       // connected to the gateway: it is usable once created, and the test only
       // checks that the broker exists.
@@ -377,21 +362,10 @@ export function Integrations() {
         setCallbackCopied(false);
       }
 
-      console.log('Loading integrations...');
       await loadIntegrations();
-      console.log('=== handleAddIntegration SUCCESS ===');
     } catch (error: any) {
-      console.error('=== handleAddIntegration ERROR ===');
-      console.error('Error object: [redacted]');
-      console.error('Error message:', error.message);
-      console.error('Error stack: [redacted]');
-      console.error('Error details: [redacted]');
-      
-      const errorMessage = error.message || 'Failed to create integration';
-      console.error('Setting error message:', errorMessage);
-      setMessage({ type: 'error', text: errorMessage });
+      throw new Error(error?.message || 'Failed to create integration');
     } finally {
-      console.log('=== handleAddIntegration FINALLY ===');
       setActionLoading(null);
     }
   };
@@ -411,7 +385,12 @@ export function Integrations() {
       console.log('Test result:', result);
       
       if (result.success) {
-        setMessage({ type: 'success', text: 'Connection test successful! You can now connect.' });
+        setMessage({
+          type: 'success',
+          text: isBrokerIntegration(integration.integrationType, integration.config)
+            ? 'Connection test successful! The capability broker exists and needs no Connect step; it is ready to use.'
+            : 'Connection test successful! You can now connect.',
+        });
         await loadIntegrations();
       } else {
         console.error('Test failed: [redacted]');
@@ -602,7 +581,10 @@ export function Integrations() {
       </div>
 
       {message && (
-        <div className={`mb-3 p-3 rounded-md text-sm ${message.type === 'success' ? 'bg-chart-2/10 text-chart-2' : 'bg-destructive/10 text-destructive'}`}>
+        <div
+          role={message.type === 'error' ? 'alert' : 'status'}
+          className={`mb-3 p-3 rounded-md text-sm ${message.type === 'success' ? 'bg-chart-2/10 text-chart-2' : 'bg-destructive/10 text-destructive'}`}
+        >
           {message.text}
         </div>
       )}
@@ -753,6 +735,7 @@ export function Integrations() {
                     statusIcon={StatusIcon}
                     backendStatus={integration.backendStatus}
                     authMethod={authMethod}
+                    isCapabilityBroker={isBrokerIntegration(integration.integrationType, integration.config)}
                     onConfigure={(integration) => handleConfigureClick(integration as Integration)}
                     onTest={(integration) => handleTest(integration as Integration)}
                     onConnect={(integration) => handleConnect(integration as Integration)}

@@ -2,18 +2,27 @@
  * broker.ts — the capability broker framework (CIT-783).
  *
  * A capability broker is a platform Lambda behind a function URL with auth
- * type AWS_IAM. An agent reaches it by assuming its integration's
- * `citadel-int-<id>` role and signing the request. `createCapabilityBroker`
- * wraps a capability's `handle` function in everything that must hold for
- * every broker, in this order:
+ * type AWS_IAM. Two kinds of signed caller reach it (CIT-826): the assumed
+ * `citadel-int-<id>` role of an integration, or the session of an agent role
+ * `citadel-agent-<id>` that the credential vender gave a grant on this broker's
+ * URL. `createCapabilityBroker` wraps a capability's `handle` function in
+ * everything that must hold for every broker, in this order:
  *
  *   1. identity   the caller is the signed assumed role, mapped to an
- *                 integration id (identity.ts). Nothing in the payload counts.
+ *                 integration id or to an agent id (identity.ts). Nothing in
+ *                 the payload counts.
  *   2. integration the integration row gives the organisation and the broker's
  *                 settings, and must be an AWS_LAMBDA integration of this very
- *                 broker in a usable status (integration-store.ts).
+ *                 broker in a usable status (integration-store.ts). For an
+ *                 agent caller the agent's own record is read first
+ *                 (agent-store.ts): the integration named in the
+ *                 `x-citadel-integration` header must be on the list that the
+ *                 record declares, and the row's organisation must be the
+ *                 record's. The header is a selector that is checked against
+ *                 the record, never an identity.
  *   3. admission  a minute slot, then a day slot committed in ONE transaction
  *                 with the ledger row (counters.ts, governance ledger writer).
+ *                 An agent caller first takes its own share of both windows.
  *                 A call is admitted only when its row is written.
  *   4. request    the body is parsed and its identity-looking keys removed.
  *   5. capability `handle(ctx, request)` runs under the integration of the
@@ -32,12 +41,24 @@ import {
   writeAuditRow,
 } from "../utils/governance-ledger-writer";
 import {
+  agentShareOf,
   daySlotMutation,
+  takeAgentDaySlot,
+  takeAgentMinuteSlot,
   takeMinuteSlot,
   type CapabilityLimits,
 } from "./counters";
-import { resolveCaller, selfFromFunctionArn } from "./identity";
-import { loadBrokerIntegration } from "./integration-store";
+import { loadAgentGrant } from "./agent-store";
+import {
+  resolveAgentCaller,
+  resolveCaller,
+  selfFromFunctionArn,
+  type BrokerSelf,
+} from "./identity";
+import {
+  loadBrokerIntegration,
+  type BrokerIntegration,
+} from "./integration-store";
 
 export const CAPABILITY_LEDGER_SCOPE = "capability-call" as const;
 
@@ -49,17 +70,25 @@ const MAX_MAX_REQUEST_BYTES = 5 * 1024 * 1024;
 /** Request keys that look like an identity. They are removed, not trusted. */
 const IDENTITY_KEYS: ReadonlySet<string> = new Set([
   "integrationId",
+  "agentId",
   "orgId",
   "organizationId",
   "organisationId",
   "__proto__",
 ]);
 
+/** Header an agent caller names its integration in; checked, never trusted. */
+export const INTEGRATION_SELECTOR_HEADER = "x-citadel-integration";
+
+const SELECTOR_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 /** The parts of a function URL event the framework reads. */
 export interface FunctionUrlEvent {
   body?: string | null;
   isBase64Encoded?: boolean;
   requestContext?: unknown;
+  headers?: Record<string, string | undefined> | null;
 }
 
 /** The parts of the Lambda context the framework reads. */
@@ -79,6 +108,8 @@ export interface CapabilityContext {
   readonly capability: string;
   readonly integrationId: string;
   readonly orgId: string;
+  /** The signed agent behind the call; absent for an integration caller. */
+  readonly agentId?: string;
   /** The stored configuration of the caller's integration. */
   readonly config: Readonly<Record<string, unknown>>;
   readonly requestId: string;
@@ -212,18 +243,163 @@ function auditRow(
   roleName: string,
   requestId: string,
   limits: CapabilityLimits,
+  agentId?: string,
 ): AuditRowInput {
   return {
     scope: CAPABILITY_LEDGER_SCOPE,
     decision,
-    requestingAgent: `integration:${integrationId}`,
+    requestingAgent:
+      agentId === undefined ? `integration:${integrationId}` : `agent:${agentId}`,
     targetAgent: `capability:${capability}`,
     reason,
     orgId,
     decidedBy: `role:${roleName}`,
     workflowId: `AUDIT#${CAPABILITY_LEDGER_SCOPE}#${integrationId}`,
-    details: { capability, integrationId, requestId, limits },
+    details: {
+      capability,
+      integrationId,
+      requestId,
+      limits,
+      ...(agentId === undefined ? {} : { agentId }),
+    },
   };
+}
+
+/** The selector header of an agent call: one uuid, or undefined. */
+function integrationSelector(event: FunctionUrlEvent): string | undefined {
+  const headers = event?.headers;
+  if (headers === null || typeof headers !== "object") return undefined;
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() !== INTEGRATION_SELECTOR_HEADER) continue;
+    return typeof value === "string" && SELECTOR_RE.test(value)
+      ? value
+      : undefined;
+  }
+  return undefined;
+}
+
+interface ResolvedCall {
+  integration: BrokerIntegration;
+  roleName: string;
+  agentId?: string;
+}
+
+type Resolution =
+  | { ok: true; call: ResolvedCall }
+  | { ok: false; response: FunctionUrlResult };
+
+function refusal(
+  capability: string,
+  reason: string,
+  extra: Record<string, unknown> = {},
+): Resolution {
+  logCall("warn", { capability, decision: "refused", reason, ...extra });
+  return { ok: false, response: respond(403, "forbidden") };
+}
+
+function unavailable(
+  capability: string,
+  reason: string,
+  err: unknown,
+  extra: Record<string, unknown> = {},
+): Resolution {
+  logCall("error", {
+    capability,
+    decision: "refused",
+    reason,
+    error: err instanceof Error ? err.name : "unknown",
+    ...extra,
+  });
+  return { ok: false, response: respond(503, "unavailable") };
+}
+
+/**
+ * Steps 1 and 2 for an agent caller (CIT-826). The agent id is the signed
+ * one. Its record is the first AWS read: a missing record or organisation
+ * refuses before the integration is read, and the integration must be on the
+ * record's list and in the record's organisation before anything is counted.
+ */
+async function resolveAgentCall(
+  event: FunctionUrlEvent,
+  self: BrokerSelf,
+  capability: string,
+  agentId: string,
+  roleName: string,
+): Promise<Resolution> {
+  const selector = integrationSelector(event);
+  if (selector === undefined) {
+    return refusal(capability, "selector_invalid", { agentId });
+  }
+  let grant;
+  try {
+    grant = await loadAgentGrant(agentId);
+  } catch (err) {
+    return unavailable(capability, "agent_lookup_failed", err, { agentId });
+  }
+  if (!grant.ok) return refusal(capability, grant.reason, { agentId });
+  if (!grant.agent.integrations.includes(selector)) {
+    return refusal(capability, "integration_not_declared", {
+      agentId,
+      integrationId: selector,
+    });
+  }
+  let lookup;
+  try {
+    lookup = await loadBrokerIntegration(selector, self);
+  } catch (err) {
+    return unavailable(capability, "integration_lookup_failed", err, {
+      agentId,
+    });
+  }
+  if (!lookup.ok) {
+    return refusal(capability, lookup.reason, {
+      agentId,
+      integrationId: selector,
+    });
+  }
+  if (lookup.integration.orgId !== grant.agent.orgId) {
+    return refusal(capability, "agent_org_mismatch", {
+      agentId,
+      integrationId: selector,
+    });
+  }
+  return { ok: true, call: { integration: lookup.integration, roleName, agentId } };
+}
+
+async function resolveCall(
+  event: FunctionUrlEvent,
+  self: BrokerSelf,
+  capability: string,
+): Promise<Resolution> {
+  const caller = resolveCaller(event, self);
+  if (caller.ok) {
+    let lookup;
+    try {
+      lookup = await loadBrokerIntegration(caller.integrationId, self);
+    } catch (err) {
+      return unavailable(capability, "integration_lookup_failed", err);
+    }
+    if (!lookup.ok) {
+      return refusal(capability, lookup.reason, {
+        integrationId: caller.integrationId,
+      });
+    }
+    return {
+      ok: true,
+      call: { integration: lookup.integration, roleName: caller.roleName },
+    };
+  }
+  if (caller.reason !== "not_integration_role") {
+    return refusal(capability, caller.reason);
+  }
+  const agent = resolveAgentCaller(event, self);
+  if (!agent.ok) {
+    return refusal(
+      capability,
+      agent.reason === "not_agent_role" ? caller.reason : agent.reason,
+    );
+  }
+  return resolveAgentCall(event, self, capability, agent.agentId, agent.roleName);
 }
 
 /**
@@ -252,40 +428,10 @@ export function createCapabilityBroker(
       return respond(503, "unavailable");
     }
 
-    // 1. identity: the signed caller, nothing else.
-    const caller = resolveCaller(event, self);
-    if (!caller.ok) {
-      logCall("warn", {
-        capability,
-        decision: "refused",
-        reason: caller.reason,
-      });
-      return respond(403, "forbidden");
-    }
-
-    // 2. the integration of the signed caller, and through it the organisation.
-    let lookup;
-    try {
-      lookup = await loadBrokerIntegration(caller.integrationId, self);
-    } catch (err) {
-      logCall("error", {
-        capability,
-        decision: "refused",
-        reason: "integration_lookup_failed",
-        error: err instanceof Error ? err.name : "unknown",
-      });
-      return respond(503, "unavailable");
-    }
-    if (!lookup.ok) {
-      logCall("warn", {
-        capability,
-        integrationId: caller.integrationId,
-        decision: "refused",
-        reason: lookup.reason,
-      });
-      return respond(403, "forbidden");
-    }
-    const { integration } = lookup;
+    // 1. identity: the signed caller, nothing else. 2. its integration.
+    const resolved = await resolveCall(event, self, capability);
+    if (!resolved.ok) return resolved.response;
+    const { integration, roleName, agentId } = resolved.call;
     const requestId = context.awsRequestId;
 
     // 3. admission: caps, and the ledger row, before anything runs.
@@ -294,8 +440,9 @@ export function createCapabilityBroker(
       limits,
       integration.integrationId,
       integration.orgId,
-      caller.roleName,
+      roleName,
       requestId,
+      agentId,
     );
     if (!admission.ok) {
       return respond(admission.status ?? 503, admission.error ?? "unavailable");
@@ -310,6 +457,7 @@ export function createCapabilityBroker(
       capability,
       integrationId: integration.integrationId,
       orgId: integration.orgId,
+      ...(agentId === undefined ? {} : { agentId }),
       config: integration.config,
       requestId,
     });
@@ -341,6 +489,7 @@ async function admit(
   orgId: string,
   roleName: string,
   requestId: string,
+  agentId?: string,
 ): Promise<Admission> {
   const row = (decision: "permit" | "deny", reason: string) =>
     auditRow(
@@ -352,22 +501,36 @@ async function admit(
       roleName,
       requestId,
       limits,
+      agentId,
     );
   const nowMs = Date.now();
   const refuse = async (
     code: "rate_limited" | "daily_cap",
+    reason: string = code,
   ): Promise<Admission> => {
-    await writeAuditRow(row("deny", code));
+    await writeAuditRow(row("deny", reason));
     logCall("warn", {
       capability,
       integrationId,
       orgId,
       decision: "deny",
-      reason: code,
+      reason,
+      ...(agentId === undefined ? {} : { agentId }),
     });
     return { ok: false, status: 429, error: code };
   };
   try {
+    // An agent caller takes its own share first (CIT-826), so one agent
+    // cannot use up the caps of an integration that others share.
+    if (agentId !== undefined) {
+      const share = agentShareOf(limits);
+      if (!(await takeAgentMinuteSlot(capability, agentId, share, nowMs))) {
+        return await refuse("rate_limited", "agent_rate_limited");
+      }
+      if (!(await takeAgentDaySlot(capability, agentId, share, nowMs))) {
+        return await refuse("daily_cap", "agent_daily_cap");
+      }
+    }
     if (!(await takeMinuteSlot(capability, integrationId, limits, nowMs))) {
       return await refuse("rate_limited");
     }

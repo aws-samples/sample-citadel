@@ -121,11 +121,12 @@ describe("the broker function URL", () => {
     });
   });
 
-  test("the function gets the three table names and no secret", () => {
+  test("the function gets the four table names and no secret", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Environment: {
         Variables: Match.objectLike({
           INTEGRATIONS_TABLE: `citadel-integrations-${ENV}`,
+          AGENT_CONFIG_TABLE: `citadel-agents-${ENV}`,
           CAPABILITY_COUNTERS_TABLE: {
             Ref: Match.stringLikeRegexp("Counters"),
           },
@@ -139,19 +140,25 @@ describe("the broker function URL", () => {
 describe("the broker role holds the narrowest grants that work", () => {
   const template = Template.fromStack(build().stack);
 
-  test("exactly three statements: Query on the index, UpdateItem on the counters, PutItem on the ledger", () => {
+  test("exactly four statements: Query on the index, GetItem on the agent table, UpdateItem on the counters, PutItem on the ledger", () => {
     const own = statements(template).filter((s) =>
       JSON.stringify(s.Action).includes("dynamodb:"),
     );
-    expect(own).toHaveLength(3);
+    expect(own).toHaveLength(4);
     const byAction = Object.fromEntries(
       own.map((s) => [JSON.stringify(s.Action), s]),
     );
     expect(Object.keys(byAction).sort()).toEqual([
+      '"dynamodb:GetItem"',
       '"dynamodb:PutItem"',
       '"dynamodb:Query"',
       '"dynamodb:UpdateItem"',
     ]);
+    // CIT-826: one read action on the agent config table, which holds the
+    // record of the signed agent. No Query, no Scan, no write, and no index.
+    expect(render(byAction['"dynamodb:GetItem"'].Resource)).toBe(
+      arnOf(`citadel-agents-${ENV}`),
+    );
     expect(render(byAction['"dynamodb:Query"'].Resource)).toBe(
       `${arnOf(`citadel-integrations-${ENV}`)}/index/${INTEGRATION_ID_INDEX}`,
     );
@@ -184,6 +191,14 @@ describe("the broker role holds the narrowest grants that work", () => {
     );
     expect(ledger).toHaveLength(1);
     expect(ledger[0].Action).toBe("dynamodb:PutItem");
+  });
+
+  test("the agent config table is read by GetItem only (CIT-826)", () => {
+    const onAgents = statements(template).filter((s) =>
+      JSON.stringify(s.Resource).includes(`table/citadel-agents-${ENV}`),
+    );
+    expect(onAgents).toHaveLength(1);
+    expect(onAgents[0].Action).toBe("dynamodb:GetItem");
   });
 
   test("the integrations table itself is not readable, only its index", () => {

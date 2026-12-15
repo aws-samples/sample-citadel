@@ -188,3 +188,58 @@ describe("AgentCredentialVender model catalog wiring (CIT-626)", () => {
     expect(deployers).toEqual(["arbiter-stack.ts"]);
   });
 });
+
+/**
+ * CIT-826 (D20 option C): the vender adds the function URLs of the capability
+ * brokers an agent declares to the agent's session, so it reads each broker's
+ * function URL configuration. The grant is one read action on the platform's
+ * own brokers of this environment. It invokes nothing and assumes no role.
+ */
+describe("AgentCredentialVender capability broker URL read (CIT-826)", () => {
+  let statements: Array<{ Effect: string; Action: unknown; Resource: unknown }>;
+
+  beforeAll(() => {
+    const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
+    const fixture = createFixture(app);
+    const stack = new ArbiterStack(app, "TestArbiterStackVenderBrokers", {
+      environment: "test",
+      env: { account: "123456789012", region: "us-east-1" },
+      ...fixture,
+    });
+    const template = Template.fromStack(stack);
+    const [id] = Object.keys(findVenderResources(template));
+    const roleRef =
+      template.toJSON().Resources[id].Properties.Role["Fn::GetAtt"][0];
+    statements = findPoliciesForRole(template, roleRef).flatMap(
+      (p) => p.Properties?.PolicyDocument?.Statement ?? [],
+    );
+  });
+
+  const actionsOf = (s: { Action?: unknown }) =>
+    ([] as string[]).concat(s.Action as string | string[]);
+
+  test("the vender may read the function URL configuration of citadel-cap functions of this environment, on one resource", () => {
+    const reads = statements.filter((s) =>
+      actionsOf(s).includes("lambda:GetFunctionUrlConfig"),
+    );
+    expect(reads).toHaveLength(1);
+    expect(actionsOf(reads[0])).toEqual(["lambda:GetFunctionUrlConfig"]);
+    expect(reads[0].Effect).toBe("Allow");
+    expect(([] as unknown[]).concat(reads[0].Resource)).toEqual([
+      "arn:aws:lambda:us-east-1:123456789012:function:citadel-cap-*-test",
+    ]);
+  });
+
+  test("the vender holds no lambda invoke action, and its only sts:AssumeRole stays on citadel-agent roles", () => {
+    expect(
+      statements.flatMap(actionsOf).filter((a) => /^lambda:Invoke/.test(a)),
+    ).toEqual([]);
+    const assumes = statements.filter((s) =>
+      actionsOf(s).includes("sts:AssumeRole"),
+    );
+    for (const s of assumes) {
+      expect(JSON.stringify(s.Resource)).toContain("role/citadel-agent-*");
+      expect(JSON.stringify(s.Resource)).not.toContain("citadel-int-");
+    }
+  });
+});

@@ -277,7 +277,7 @@ Execute custom business logic via Lambda functions as MCP tools.
 **Required IAM Permissions:**
 - `lambda:InvokeFunction` - To invoke the Lambda function
 
-**Capability brokers (a broker integration):** when the Lambda Function ARN names a platform capability broker (a function called `citadel-cap-<name>-<environment>` in the platform account, region and environment), the integration is a broker integration. Brokers are called through their own function URL with a signed request, never through the AgentCore gateway, so a broker integration skips the gateway path:
+**Capability brokers (a broker integration):** when the Lambda Function ARN names a platform capability broker (a function called `citadel-cap-<name>-<environment>` in the platform account, region and environment), the integration is a broker integration. Brokers are called through their own function URL with a signed request, never through the AgentCore gateway, so a broker integration skips the gateway path. An agent calls a broker once it declares the integration in its `requiredPermissions.integrations` (CIT-826; see [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md#calling-a-broker-from-agent-code-cit-784-cit-826)):
 
 - It needs only `config.lambdaArn` and the broker's own keys (below). It takes no execution role, no tool schema and no region. The `credentials` argument is required by the GraphQL schema, so send `{}`; anything sent in it is not stored.
 - Citadel creates no secret, no SSM parameters and no gateway target, and emits no `integration.connect.requested` event. The row starts `CONFIGURED`, which a broker already accepts.
@@ -286,7 +286,7 @@ Execute custom business logic via Lambda functions as MCP tools.
 - An update may change the broker's keys or point the integration at another broker. Pointing it at a function that is not a broker is refused: create a new integration instead.
 - An integration that names a broker only by a wrong account, region or environment is not a broker integration, so it fails validation as a gateway integration would.
 
-In the console the Lambda form switches to broker mode as soon as the ARN looks like `citadel-cap-<name>-<environment>`: it hides the execution role, tool schema and region, and shows one JSON field for the broker's keys.
+In the console the Lambda form switches to broker mode as soon as the ARN looks like `citadel-cap-<name>-<environment>`: it hides the execution role, tool schema and region, and shows one JSON field for the broker's keys. The form shows no Authentication heading in this mode. A refused create is shown as an alert inside the open dialog. After Test Connection the banner says the broker needs no Connect step, and the card of a broker integration never offers a Connect button.
 
 ```graphql
 mutation {
