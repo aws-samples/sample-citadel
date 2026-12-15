@@ -9,6 +9,7 @@
 
 import fixtureItems from "../../__tests__/fixtures/model-price-alias-items.json";
 import { fakePricingClient } from "../../__tests__/fixtures/price-list-fixtures";
+import { SECOND_PASS_ENTRIES } from "../../__tests__/fixtures/model-price-second-pass-entries";
 import { modelKeyFromId } from "../../model-catalog-sync";
 import { loadPriceAliases } from "../model-price-aliases";
 import { runPriceStep } from "../model-price-step";
@@ -153,14 +154,12 @@ describe("the shipped alias map prices the catalog models it names", () => {
     },
   );
 
-  test("the map holds one entry for each model above and no other", () => {
+  test("the map holds one entry for each model above and for each second-pass model, and no other", () => {
     const aliases = loadPriceAliases().aliases;
     expect(aliases.map((a) => [a.modelKey, a.model, a.variant]).sort()).toEqual(
-      ENTRIES.map((e) => [
-        modelKeyFromId(e.modelId),
-        e.priceListName,
-        undefined,
-      ]).sort(),
+      [...ENTRIES, ...SECOND_PASS_ENTRIES]
+        .map((e) => [modelKeyFromId(e.modelId), e.priceListName, undefined])
+        .sort(),
     );
   });
 
