@@ -229,6 +229,43 @@ describe("rows priced from the API", () => {
     expect(r.discoveredAt).toBe(OLD_AT);
   });
 
+  test("items in the SDK's own value type are priced exactly as plain strings are (CIT-835)", async () => {
+    const plain = deps();
+    const plainResult = await syncModelCatalog(plain.options);
+    const plainPuts = new Map(
+      ddbMock
+        .commandCalls(PutCommand)
+        .map((c) => c.args[0].input.Item as Record<string, unknown>)
+        .map((i) => [i.modelKey, i] as const),
+    );
+    ddbMock.resetHistory();
+
+    const client = fakePricingClient(apiPages(), { itemType: "sdk" });
+    const publishPriceMetric = jest.fn().mockResolvedValue(undefined);
+    const result = await syncModelCatalog({
+      pricingClient: client as unknown as PriceListClient,
+      priceAliases: ALIASES,
+      priceRegion: "us-west-2",
+      publishPriceMetric,
+    });
+    const first = (await client.send.mock.results[0].value) as {
+      PriceList: unknown[];
+    };
+    expect(typeof first.PriceList[0]).toBe("object");
+    expect(result.pricing).toMatchObject({ status: "ok" });
+    expect(result.pricing).toEqual(plainResult.pricing);
+    expect((result.pricing as { priced: number }).priced).toBeGreaterThan(0);
+    expect(publishPriceMetric).toHaveBeenCalledWith(
+      (result.pricing as { priced: number }).priced,
+    );
+    const r = putFor("prov-listed")!;
+    expect(r.pricingSource).toBe("aws_price_list");
+    expect(r.inputPer1kTokens).toBe(
+      plainPuts.get("prov-listed")!.inputPer1kTokens,
+    );
+    expect(r.outputPer1kTokens).toBe(0.02);
+  });
+
   test("a newly discovered model the API prices gets the API price", async () => {
     const { options } = deps();
     await syncModelCatalog(options);
@@ -407,6 +444,16 @@ describe("a failed price step leaves every price and the Bedrock work finishes",
       () => ({ send: jest.fn(() => new Promise(() => undefined)) }),
       "timeout",
       { priceListOptions: { callTimeoutMs: 20 } },
+    ],
+    [
+      "the API answers with items none of which the reader can take (CIT-835)",
+      () => ({
+        send: jest.fn(async () => ({
+          PriceList: [1, null, {}, [], true],
+        })),
+      }),
+      "unreadable_items",
+      {},
     ],
     [
       "the API pages without end",

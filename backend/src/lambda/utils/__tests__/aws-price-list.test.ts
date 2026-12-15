@@ -16,6 +16,7 @@ import {
 } from "../aws-price-list";
 import {
   fakePricingClient,
+  itemsAsSdkReturns,
   modelPair,
   priceItem,
 } from "../../__tests__/fixtures/price-list-fixtures";
@@ -403,5 +404,83 @@ describe("lookupPrice: a bad item is refused and never becomes a price", () => {
     );
     expect(catalog.skippedItems).toBe(2);
     expect(lookupPrice(catalog, "Good", "standard").status).toBe("matched");
+  });
+});
+
+describe("items as the installed SDK returns them (CIT-835)", () => {
+  test("the SDK's items are objects, not plain strings", async () => {
+    const [item] = await itemsAsSdkReturns([priceItem()]);
+    expect(typeof item).toBe("object");
+    expect(item).toBeInstanceOf(String);
+  });
+
+  test("a price list read through the SDK's deserializer prices the model", async () => {
+    const items = await itemsAsSdkReturns(modelPair("Good", "3.0", "15.0"));
+    const catalog = buildPriceCatalog(items, REGION);
+    expect(catalog.skippedItems).toBe(0);
+    expect(catalog.wrongTypeItems).toBe(0);
+    expect(lookupPrice(catalog, "Good", "standard")).toEqual({
+      status: "matched",
+      inputPer1kTokens: 0.003,
+      outputPer1kTokens: 0.015,
+      currency: "USD",
+    });
+  });
+
+  test("fetchPriceList keeps the SDK's items and the catalog built from them is priced", async () => {
+    const client = fakePricingClient(
+      { AmazonBedrock: [modelPair("Good", "3.0", "15.0")] },
+      { itemType: "sdk" },
+    );
+    const fetched = await fetchPriceList(client as unknown as PriceListClient, {
+      region: REGION,
+    });
+    expect(fetched.items).toHaveLength(2);
+    expect(typeof fetched.items[0]).toBe("object");
+    const catalog = buildPriceCatalog(fetched.items, REGION);
+    expect(lookupPrice(catalog, "Good", "standard").status).toBe("matched");
+  });
+
+  test("a String object holding the JSON is read like a string", () => {
+    const items = modelPair("Good", "3.0", "15.0").map((s) => new String(s));
+    const catalog = buildPriceCatalog(items, REGION);
+    expect(catalog.skippedItems).toBe(0);
+    expect(lookupPrice(catalog, "Good", "standard").status).toBe("matched");
+  });
+
+  test("a lazy item whose text is not JSON is skipped as unparseable, not as a wrong type", async () => {
+    const items = await itemsAsSdkReturns(["not json"]);
+    const catalog = buildPriceCatalog(items, REGION);
+    expect(catalog.skippedItems).toBe(1);
+    expect(catalog.wrongTypeItems).toBe(0);
+  });
+
+  const wrongTypes: Array<[string, unknown]> = [
+    ["a number", 42],
+    ["null", null],
+    ["undefined", undefined],
+    ["a boolean", true],
+    ["an array", [priceItem()]],
+    ["an already parsed object", JSON.parse(priceItem())],
+    ["an object that only looks like text", { toString: () => priceItem() }],
+  ];
+
+  test.each(wrongTypes)(
+    "%s is refused, skipped and counted as a wrong type",
+    (_name, raw) => {
+      const catalog = buildPriceCatalog(
+        [raw, ...modelPair("Good", "3.0", "15.0")],
+        REGION,
+      );
+      expect(catalog.skippedItems).toBe(1);
+      expect(catalog.wrongTypeItems).toBe(1);
+      expect(lookupPrice(catalog, "Good", "standard").status).toBe("matched");
+    },
+  );
+
+  test("an unparseable string is skipped but is not a wrong type", () => {
+    const catalog = buildPriceCatalog(["not json"], REGION);
+    expect(catalog.skippedItems).toBe(1);
+    expect(catalog.wrongTypeItems).toBe(0);
   });
 });
