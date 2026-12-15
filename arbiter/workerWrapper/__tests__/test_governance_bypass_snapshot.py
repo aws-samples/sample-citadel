@@ -27,7 +27,7 @@ _ALLOWED_READS = {
 # Callers of ``_governance_bypass()`` in constitution_gate.py.
 _ALLOWED_HELPER_CALLERS = {
     'ConstitutionGate.__init__',
-    '_shadow_verdict_table',
+    '_parent_verdict_table',
 }
 
 

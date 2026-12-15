@@ -15,6 +15,8 @@ import json
 import os
 import stat
 import sys
+import time
+import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -297,14 +299,31 @@ class TestWorkerIndexDrain:
     try/finally, drain after exit (success or failure), always remove, and
     surface a failed PERMIT write through the existing node-failure path."""
 
-    def _dispatch(self, run_side_effect, drain_write, events):
+    @staticmethod
+    def _table(decision=ArbitrationDecision.PERMIT):
+        entry = constitution_gate.VerdictEntry(
+            decision=decision, refuse=decision != ArbitrationDecision.PERMIT,
+            reason='r', scope_evaluated='worker-tool-dispatch',
+        )
+        return constitution_gate.ConstitutionVerdictTable(
+            mode='strict', bypass=False, declared_tools=None, unconfirmed=False,
+            entries={}, defaults={False: entry, True: entry},
+        )
+
+    def _dispatch(self, run_side_effect, drain_write, events, table=None):
         captured = {}
 
         def fake_run(request, creds, extra_env, **kwargs):
             captured['path'] = extra_env.get(FINDINGS_OUTBOX_ENV)
             captured['mode'] = stat.S_IMODE(os.stat(captured['path']).st_mode)
+            # What the table-enforcing child queues for one tool call (CIT-664):
+            # the call, not a decision.
             with open(captured['path'], 'a') as fh:
-                fh.write(_outbox_line(_finding(agent='agent-A')))
+                fh.write(json.dumps({
+                    'kind': constitution_gate.CONSTITUTION_CALL_KIND,
+                    'findingId': str(uuid.uuid4()), 'toolName': 'good_tool',
+                    'toolUseId': 'tu-1', 'timestamp': time.time(), 'failure': False,
+                }) + '\n')
             return run_side_effect()
 
         with patch.dict('os.environ', _NODE_ENV):
@@ -315,6 +334,8 @@ class TestWorkerIndexDrain:
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
                      patch.object(constitution_gate, 'write_finding', drain_write), \
+                     patch.object(index, '_governance_verdict_table',
+                                  return_value=table or self._table()), \
                      patch.object(index, 'run_agent_in_subprocess', side_effect=fake_run):
                     index.process_event(dict(NODE_MESSAGE), {})
         return captured
@@ -336,6 +357,10 @@ class TestWorkerIndexDrain:
 
         assert captured['mode'] == 0o600
         write.assert_called_once()
+        row = write.call_args.args[0]
+        assert (row.decision, row.target_agent) == (
+            ArbitrationDecision.PERMIT, 'tool:good_tool',
+        )
         assert not os.path.exists(captured['path'])
         assert self._detail_type(events) == 'workflow.node.completed'
 
@@ -369,14 +394,8 @@ class TestWorkerIndexDrain:
         def run_deny():
             return 'done'
 
-        with patch.object(
-            sys.modules[__name__], '_finding',
-            lambda *a, **k: GovernanceFinding.create(
-                workflow_id='exec-1', decision=ArbitrationDecision.DENY,
-                requesting_agent='agent-A', target_agent='tool:x', reason='r',
-                scope_evaluated='worker-tool-dispatch',
-            ),
-        ):
-            self._dispatch(run_deny, write, events)
+        self._dispatch(
+            run_deny, write, events, table=self._table(ArbitrationDecision.DENY),
+        )
 
         assert self._detail_type(events) == 'workflow.node.completed'
