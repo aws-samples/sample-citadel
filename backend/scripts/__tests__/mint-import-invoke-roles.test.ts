@@ -6,6 +6,7 @@
  * else. Every client is a fake over a stateful account: no test makes an AWS
  * call, and the script is never run against a real account from here.
  */
+import { GetRegistryRecordCommand } from "@aws-sdk/client-agent-registry-control";
 import {
   GetRoleCommand,
   GetRolePolicyCommand,
@@ -61,10 +62,26 @@ interface FakeRole {
   policy: AgentInvocationBlock | "other";
 }
 
+interface WorldOpts {
+  /** Record ids whose detail GET never succeeds (not a throttle). */
+  failRecords?: string[];
+  /** Record ids whose detail GET is throttled for the first n tries. */
+  throttleFirst?: Record<string, number>;
+  /**
+   * Like dev on 2026-12-15: a detail GET that starts while another one is
+   * still running is answered with ThrottlingException.
+   */
+  throttleConcurrent?: boolean;
+  extraRoleNames?: string[];
+}
+
+const throttled = () =>
+  Object.assign(new Error("Rate exceeded"), { name: "ThrottlingException" });
+
 function world(
   records: Rec[],
   roles: Record<string, FakeRole> = {},
-  opts: { partial?: boolean; extraRoleNames?: string[] } = {},
+  opts: WorldOpts = {},
 ) {
   const state = new Map(Object.entries(roles));
   const calls: string[] = [];
@@ -79,14 +96,64 @@ function world(
   const noSuch = () =>
     Object.assign(new Error("no such role"), { name: "NoSuchEntityException" });
 
-  const registry = {
-    listResourcesChecked: async () => {
-      calls.push("List");
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const tries = new Map<string, number>();
+  const getRecord = async (recordId: string) => {
+    calls.push("GetRecord");
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      // Yield so that concurrent callers overlap.
+      await new Promise((resolve) => setImmediate(resolve));
+      const n = (tries.get(recordId) ?? 0) + 1;
+      tries.set(recordId, n);
+      if (opts.throttleConcurrent && inFlight > 1) throw throttled();
+      if (n <= (opts.throttleFirst?.[recordId] ?? 0)) throw throttled();
+      if (opts.failRecords?.includes(recordId)) {
+        throw new Error("AccessDenied");
+      }
+      const r = records.find((x) => x.recordId === recordId)!;
       return {
-        items: records,
-        partial: opts.partial ?? false,
-        droppedCount: opts.partial ? 2 : 0,
-        throttled: false,
+        recordId,
+        name: recordId,
+        status: "APPROVED",
+        descriptors: { custom: { data: r.customDescriptorContent } },
+      };
+    } finally {
+      inFlight--;
+    }
+  };
+
+  const registry = {
+    getRegistryId: () => "reg-1",
+    getClient: () => ({
+      send: async (cmd: unknown) => {
+        if (cmd instanceof GetRegistryRecordCommand) {
+          return getRecord(cmd.input.recordId!);
+        }
+        throw new Error(
+          `unexpected registry call ${(cmd as object).constructor.name}`,
+        );
+      },
+    }),
+    listResourceSummaries: async () => {
+      calls.push("List");
+      return records.map((r) => ({ recordId: r.recordId }));
+    },
+    // What the script called before CIT-824: the concurrent N+1 listing. A
+    // dropped detail GET makes the listing partial.
+    listResourcesChecked: async () => {
+      calls.push("ListChecked");
+      const results = await Promise.allSettled(
+        records.map((r) => getRecord(r.recordId)),
+      );
+      const dropped = results.filter((x) => x.status === "rejected").length;
+      return {
+        items: records.filter((_, i) => results[i].status === "fulfilled"),
+        partial: dropped > 0,
+        droppedCount: dropped,
+        throttled: dropped > 0,
       };
     },
     deserializeCustomMetadata: <T>(json: string | null | undefined): T =>
@@ -178,9 +245,18 @@ function world(
     },
   };
   return {
-    deps: { registry, iam, pm, accountId: ACCOUNT, region: REGION },
+    deps: {
+      registry,
+      iam,
+      pm,
+      accountId: ACCOUNT,
+      region: REGION,
+      delayMs: 0,
+      sleepFn: async () => undefined,
+    },
     calls,
     ensure,
+    maxInFlight: () => maxInFlight,
   };
 }
 
@@ -190,6 +266,7 @@ const args = (over: Partial<MintArgs> = {}): MintArgs => ({
   handlerRoleArn: HANDLER,
   recordId: undefined,
   apply: false,
+  delayMs: 0,
   ...over,
 });
 
@@ -221,7 +298,16 @@ describe("parseArgs", () => {
       handlerRoleArn: HANDLER,
       recordId: undefined,
       apply: false,
+      delayMs: 250,
     });
+  });
+
+  it("--delay-ms sets the pause between registry reads; it must be a non-negative integer", () => {
+    expect(parseArgs([...base, "--delay-ms", "0"]).delayMs).toBe(0);
+    expect(parseArgs([...base, "--delay-ms", "500"]).delayMs).toBe(500);
+    expect(() => parseArgs([...base, "--delay-ms", "-1"])).toThrow();
+    expect(() => parseArgs([...base, "--delay-ms", "x"])).toThrow();
+    expect(() => parseArgs([...base, "--delay-ms"])).toThrow();
   });
 
   it("--dry-run keeps it a dry run, --apply writes, --record-id is the canary", () => {
@@ -272,7 +358,9 @@ describe("runMint — dry run (the default)", () => {
   it("makes no call but reads: list, get role, get policy, list roles", async () => {
     const w = world([rec("rec1", approved("AGENTCORE_RUNTIME", RUNTIME))]);
     await runMint(args(), w.deps);
-    expect(new Set(w.calls)).toEqual(new Set(["List", "GetRole", "ListRoles"]));
+    expect(new Set(w.calls)).toEqual(
+      new Set(["List", "GetRecord", "GetRole", "ListRoles"]),
+    );
   });
 });
 
@@ -472,9 +560,7 @@ describe("runMint — orphans and safety", () => {
     const w = world(
       [rec("rec1", approved("AGENTCORE_RUNTIME", RUNTIME))],
       {},
-      {
-        partial: true,
-      },
+      { failRecords: ["rec1"] },
     );
 
     await expect(runMint(args({ apply: true }), w.deps)).rejects.toThrow(
@@ -482,7 +568,23 @@ describe("runMint — orphans and safety", () => {
     );
 
     expect(w.ensure).toEqual([]);
-    expect(w.calls).toEqual(["List"]);
+    expect(w.calls).not.toContain("GetRole");
+    expect(w.calls).not.toContain("ListRoles");
+  });
+
+  it("an unreadable record is named by count, and no IAM call is made", async () => {
+    const w = world(
+      [
+        rec("rec1", approved("AGENTCORE_RUNTIME", RUNTIME)),
+        rec("rec2", approved("LAMBDA_INVOKE", FUNCTION)),
+      ],
+      {},
+      { failRecords: ["rec2"] },
+    );
+    await expect(runMint(args({ apply: true }), w.deps)).rejects.toThrow(
+      /1 record\(s\) not read/,
+    );
+    expect(w.calls.filter((c) => /Role/.test(c))).toEqual([]);
   });
 
   it("a read error on one role is an error for that record only", async () => {
@@ -504,5 +606,81 @@ describe("runMint — orphans and safety", () => {
 
     expect(summary.errors).toBe(1);
     expect(summary.wouldCreate).toBe(1);
+  });
+});
+
+describe("runMint — registry throttling (CIT-824)", () => {
+  const three = () => [
+    rec("rec1", approved("AGENTCORE_RUNTIME", RUNTIME)),
+    rec("rec2", approved("LAMBDA_INVOKE", FUNCTION)),
+    rec("rec3", approved("BEDROCK_AGENT", "AGENT12345/ALIAS67890")),
+  ];
+
+  it("reads the detail of each record one at a time, so concurrent reads are never throttled", async () => {
+    const w = world(three(), {}, { throttleConcurrent: true });
+
+    const summary = await runMint(args(), w.deps);
+
+    expect(w.maxInFlight()).toBe(1);
+    expect(summary).toMatchObject({ scanned: 3, wouldCreate: 3, errors: 0 });
+  });
+
+  it("retries a throttled detail read and still completes", async () => {
+    const w = world(three(), {}, { throttleFirst: { rec1: 2, rec3: 1 } });
+
+    const summary = await runMint(args(), w.deps);
+
+    expect(summary).toMatchObject({ scanned: 3, wouldCreate: 3 });
+  });
+
+  it("a record that stays throttled makes the listing incomplete: exit path is the throw, nothing is written", async () => {
+    const w = world(three(), {}, { throttleFirst: { rec2: 99 } });
+
+    await expect(runMint(args({ apply: true }), w.deps)).rejects.toThrow(
+      /incomplete/,
+    );
+
+    expect(w.ensure).toEqual([]);
+    expect(w.calls).not.toContain("GetRole");
+  });
+
+  it("--record-id with a throttled other record still reads every record before it acts", async () => {
+    const w = world(three(), {}, { throttleFirst: { rec1: 1 } });
+    const summary = await runMint(
+      args({ apply: true, recordId: "rec2" }),
+      w.deps,
+    );
+    expect(summary.created).toBe(1);
+    expect(w.ensure.map((c) => c.resourceId)).toEqual(["rec2"]);
+  });
+
+  it("a record the reader files as a tool but the server stamped as an agent is still scanned", async () => {
+    const r = rec("rec1", approved("AGENTCORE_RUNTIME", RUNTIME));
+    // No manifest: the reader's shape check says tool; the stamp says agent.
+    const w = world([r]);
+    const summary = await runMint(args(), w.deps);
+    expect(summary).toMatchObject({ scanned: 1, wouldCreate: 1 });
+  });
+
+  it("a record stamped as a tool is not scanned, whatever its descriptor holds", async () => {
+    const r = rec("rec1", approved("AGENTCORE_RUNTIME", RUNTIME));
+    r.customDescriptorContent = JSON.stringify({
+      ...JSON.parse(r.customDescriptorContent),
+      citadelKind: "tool",
+    });
+    const w = world([r]);
+    const summary = await runMint(args({ apply: true }), w.deps);
+    expect(summary.scanned).toBe(0);
+    expect(w.ensure).toEqual([]);
+  });
+
+  it("a descriptor that is not JSON counts as not read and stops the run", async () => {
+    const r = rec("rec1", approved("AGENTCORE_RUNTIME", RUNTIME));
+    r.customDescriptorContent = "{not json";
+    const w = world([r]);
+    await expect(runMint(args({ apply: true }), w.deps)).rejects.toThrow(
+      /1 record\(s\) not read/,
+    );
+    expect(w.calls).not.toContain("GetRole");
   });
 });

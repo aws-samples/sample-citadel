@@ -37,7 +37,11 @@
  *     --registry-id <registry id> \
  *     --resolver-role-arn <role arn of the import resolver function> \
  *     --handler-role-arn <role arn of the agent message handler function> \
- *     [--record-id <id>] [--dry-run] [--apply]
+ *     [--record-id <id>] [--dry-run] [--apply] [--delay-ms 250]
+ *
+ * The Registry is read one record at a time (scripts/lib/registry-sequential-reader.ts:
+ * a pause of --delay-ms between reads, a backoff on throttling). A record that
+ * cannot be read stops the run before any IAM call, with exit code 1.
  *
  * Env: AWS_REGION (or AWS_DEFAULT_REGION), the region of the Registry and of
  *      the deployment. With --apply, PERMISSIONS_BOUNDARY_ARN_IMPORT (the
@@ -61,8 +65,10 @@ import {
   usesPlatformInvokeRole,
   type ImportRoleContext,
 } from "../src/utils/import-invoke-role";
+import { resolveKindFromParsed } from "../src/utils/citadel-kind";
 import { PolicyManager } from "../src/utils/policy-manager";
 import { BOUNDARY_ROLE_PREFIX } from "../src/utils/permissions-boundary";
+import { readRegistrySequentially } from "./lib/registry-sequential-reader";
 import { requireBoundaryEnvOrExit } from "./lib/require-boundary-env";
 
 // ---------------------------------------------------------------------------
@@ -71,7 +77,7 @@ import { requireBoundaryEnvOrExit } from "./lib/require-boundary-env";
 
 const USAGE =
   "Usage: --registry-id <id> --resolver-role-arn <arn> --handler-role-arn <arn> " +
-  "[--record-id <id>] [--apply] [--dry-run]";
+  "[--record-id <id>] [--apply] [--dry-run] [--delay-ms <n>]";
 const KNOWN_FLAGS = new Set([
   "--registry-id",
   "--resolver-role-arn",
@@ -79,7 +85,9 @@ const KNOWN_FLAGS = new Set([
   "--record-id",
   "--apply",
   "--dry-run",
+  "--delay-ms",
 ]);
+const DEFAULT_DELAY_MS = 250;
 const ROLE_ARN_RE = /^arn:aws:iam::\d{12}:role\/[\w+=,.@/-]+$/;
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,48}$/;
 const ROLE_PREFIX = BOUNDARY_ROLE_PREFIX.import;
@@ -91,6 +99,8 @@ export interface MintArgs {
   handlerRoleArn: string;
   recordId: string | undefined;
   apply: boolean;
+  /** Pause between two registry reads (ms). */
+  delayMs: number;
 }
 
 function roleArnOrThrow(flag: string, value: string): string {
@@ -111,6 +121,7 @@ export function parseArgs(argv: string[]): MintArgs {
     handlerRoleArn: "",
     recordId: undefined,
     apply: false,
+    delayMs: DEFAULT_DELAY_MS,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -133,6 +144,16 @@ export function parseArgs(argv: string[]): MintArgs {
       case "--apply":
         out.apply = true;
         break;
+      case "--delay-ms": {
+        const raw = argv[++i] ?? "";
+        if (!/^\d+$/.test(raw)) {
+          throw new Error(
+            `--delay-ms must be a non-negative integer.\n${USAGE}`,
+          );
+        }
+        out.delayMs = Number(raw);
+        break;
+      }
       default:
         break; // --dry-run: the default
     }
@@ -161,8 +182,15 @@ export function parseArgs(argv: string[]): MintArgs {
 export interface MintDeps {
   registry: Pick<
     RegistryService,
-    "listResourcesChecked" | "deserializeCustomMetadata"
+    | "listResourceSummaries"
+    | "getClient"
+    | "getRegistryId"
+    | "deserializeCustomMetadata"
   >;
+  /** Pause between registry reads; defaults to the value of the arguments. */
+  delayMs?: number;
+  /** Injectable sleep for tests. */
+  sleepFn?: (ms: number) => Promise<void>;
   iam: Pick<IAMClient, "send">;
   pm: Pick<PolicyManager, "ensureRole">;
   accountId: string;
@@ -264,16 +292,38 @@ export async function runMint(
       "…",
   );
 
+  // One detail read at a time, with a pause and a backoff on throttling: the
+  // concurrent listing of RegistryService stopped on throttling in dev (CIT-824).
+  const read = await readRegistrySequentially(registry as RegistryService, {
+    delayMs: deps.delayMs ?? args.delayMs,
+    limit: 0,
+    sleepFn: deps.sleepFn,
+  });
+  // The reader sorts by the shape of the descriptor only; the script keeps the
+  // records that RegistryService.listResources("agent") kept: the server's
+  // `citadelKind` stamp, else the shape, says agent or app.
+  let unreadable = read.errors;
+  const records: RegistryRecord[] = [];
+  for (const record of [...read.agents, ...read.tools]) {
+    try {
+      const meta = record.customDescriptorContent
+        ? JSON.parse(record.customDescriptorContent)
+        : {};
+      const kind = resolveKindFromParsed(meta);
+      if (kind === "agent" || kind === "app") records.push(record);
+    } catch {
+      unreadable++;
+    }
+  }
   // Acting on a partial list would report records as having no role (and
   // roles as orphans) that merely were not read: refuse, like the import path.
-  const listing = await registry.listResourcesChecked("agent");
-  if (listing.partial || listing.droppedCount > 0 || listing.throttled) {
+  if (unreadable > 0) {
     throw new Error(
-      `The registry listing is incomplete (${listing.droppedCount} record(s) not read). Nothing was changed; run again.`,
+      `The registry listing is incomplete (${unreadable} record(s) not read). Nothing was changed; run again.`,
     );
   }
 
-  for (const record of listing.items as RegistryRecord[]) {
+  for (const record of records) {
     const id = record.recordId;
     if (args.recordId && id !== args.recordId) continue;
     summary.scanned++;
