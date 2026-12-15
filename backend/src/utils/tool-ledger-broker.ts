@@ -26,5 +26,14 @@ export function smokeMarkerTableName(environment: string): string {
   return `${SMOKE_MARKER_TABLE_PREFIX}${environment}`;
 }
 
-/** The seeded diagnostic agent whose tool writes the smoke marker. */
+/**
+ * The name of the seeded diagnostic agent whose tool writes the smoke marker.
+ * Dispatch passes the agent's registry record id, never this name.
+ */
 export const SMOKE_FIXTURE_AGENT_ID = "smoke-idempotency-agent";
+
+/** The module the seeder bundles for the smoke agent (its row's `codeKey`). */
+export const SMOKE_FIXTURE_MODULE_FILENAME = "smoke_idempotency_agent.py";
+
+/** The `createdBy` the seeder (`arbiter/seedConfig/index.py`) writes on its rows. */
+export const SEEDER_CREATED_BY = "seedConfig";

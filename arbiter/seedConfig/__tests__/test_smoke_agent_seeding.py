@@ -217,3 +217,48 @@ class TestSeederIdempotency:
         assert first_items[0] == second_items[0]
         assert first_send.call_args[0][2] == "SUCCESS"
         assert second_send.call_args[0][2] == "SUCCESS"
+
+
+class TestRowTheCredentialVenderRecognises:
+    """CIT-836: the credential vender grants the smoke marker write from the
+    smoke agent's own seeded row (backend/src/lambda/agent-credential-vender.ts,
+    ``isSeededSmokeAgentRow``), because dispatch passes the registry record id,
+    not the name. These are the fields it reads; a change here must change it.
+    """
+
+    RECORD_ID = "recSmokeAAAA1"
+
+    def _seed(self):
+        items = {}
+
+        class _Table:
+            def put_item(self, *, Item):
+                items[Item["agentId"]] = dict(Item)
+
+            def get_item(self, **_kwargs):
+                return {}
+
+        record = {"recordId": self.RECORD_ID, "status": "APPROVED"}
+        with patch("index._seed_agent_registry_record", return_value=record), \
+             patch("index._put_scoped_module"), \
+             patch("index.boto3"):
+            index._seed_smoke_idempotency_agent(
+                _Table(), "https://sqs.fake/worker", "fake-code-bucket",
+            )
+        return items
+
+    def test_canonical_row_carries_what_the_vender_checks(self):
+        row = self._seed()[self.RECORD_ID]
+        assert row["agentId"] == self.RECORD_ID
+        assert row["name"] == "smoke-idempotency-agent"
+        assert row["createdBy"] == "seedConfig"
+        assert row["citadelKind"] == "agent"
+        assert row["orgId"] == index.ALL_ORGS == "All Organizations"
+        assert row["codeKey"] == (
+            f"agents/{self.RECORD_ID}/smoke_idempotency_agent.py"
+        )
+
+    def test_name_keyed_pointer_carries_none_of_it(self):
+        pointer = self._seed()["smoke-idempotency-agent"]
+        for field in ("name", "createdBy", "citadelKind", "codeKey"):
+            assert field not in pointer

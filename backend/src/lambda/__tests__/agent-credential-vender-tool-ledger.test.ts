@@ -18,7 +18,8 @@
  *   statement does not turn it into a vend);
  * - the session never names the ledger table, the executions table or a
  *   wildcard, and a request cannot choose the broker ARN;
- * - the smoke fixture agent, and only it, also gets PutItem on the smoke table.
+ * - the seeded smoke agent, recognised by its own verified record (not by the
+ *   id the caller passes), and only it, also gets PutItem on the smoke table.
  */
 
 const mockGetAccountContext = jest.fn();
@@ -191,7 +192,9 @@ describe("every vend carries the ledger broker statement", () => {
     expect(result.error).toBeUndefined();
     expect(result.ledgerBroker).toBe(true);
     expect(rolePolicies().slice(-2)).toEqual(LEDGER_STATEMENTS);
-    expect(sessionStatements().slice(-2)).toEqual(LEDGER_STATEMENTS.map(asSession));
+    expect(sessionStatements().slice(-2)).toEqual(
+      LEDGER_STATEMENTS.map(asSession),
+    );
     expectNoUnconditionalInvoke();
   });
 
@@ -337,38 +340,135 @@ describe("an integration-only request still grants nothing the integration did n
 });
 
 describe("the smoke fixture agent", () => {
+  const RECORD_ID = "recSmokeAAAA1";
+  const NAME = "smoke-idempotency-agent";
+  const MODULE = "smoke_idempotency_agent.py";
+
+  /** The canonical row arbiter/seedConfig/index.py writes for the smoke agent. */
+  const seededRow = (over: Record<string, unknown> = {}) => ({
+    agentId: RECORD_ID,
+    name: NAME,
+    createdBy: "seedConfig",
+    citadelKind: "agent",
+    orgId: SEED_ORG,
+    registryRecordId: RECORD_ID,
+    codeKey: `agents/${RECORD_ID}/${MODULE}`,
+    ...over,
+  });
+  /** The thin pointer row the seeder writes under the agent's name. */
+  const pointerRow = () => ({
+    agentId: NAME,
+    _canonicalRecordId: RECORD_ID,
+    state: "active",
+    orgId: SEED_ORG,
+    registryRecordId: RECORD_ID,
+  });
+  const serve = (row: Record<string, unknown> | undefined) =>
+    mockDynamoSend.mockImplementation((command: unknown) => {
+      const input =
+        (command as { input?: Record<string, unknown> }).input || {};
+      if (input.TableName === "agent-config-table") {
+        return Promise.resolve(row ? { Item: row } : {});
+      }
+      return Promise.resolve({});
+    });
+  const PUT_SMOKE: Policy = {
+    actions: ["dynamodb:PutItem"],
+    resources: [SMOKE_ARN],
+  };
+
   beforeEach(() => {
     process.env.SMOKE_MARKER_TABLE_NAME = SMOKE_TABLE;
-    agentOrg = SEED_ORG;
+    serve(seededRow());
   });
 
-  test("gets PutItem on the smoke table, beside the broker statement", async () => {
-    const result = await vend(
-      {},
-      { ledgerBroker: true },
-      "smoke-idempotency-agent",
-    );
+  test("dispatch passes the record id: the seeded record gets PutItem on the smoke table, beside the broker statement", async () => {
+    const result = await vend({}, { ledgerBroker: true }, RECORD_ID);
     expect(result.credentials).not.toBeNull();
-    expect(rolePolicies()).toEqual([
-      ...LEDGER_STATEMENTS,
-      { actions: ["dynamodb:PutItem"], resources: [SMOKE_ARN] },
-    ]);
+    expect(rolePolicies()).toEqual([...LEDGER_STATEMENTS, PUT_SMOKE]);
+    expect(sessionStatements().slice(-1)).toEqual([asSession(PUT_SMOKE)]);
     expectNoUnconditionalInvoke();
   });
 
+  test("a tenant agent with the same name gets nothing of it, whatever its id", async () => {
+    serve(seededRow({ orgId: "org-a", createdBy: "someone" }));
+    await vend({}, { ledgerBroker: true }, RECORD_ID);
+    expect(rolePolicies()).toEqual(LEDGER_STATEMENTS);
+  });
+
+  test("a tenant agent whose id is the name gets nothing of it", async () => {
+    serve({ agentId: NAME, name: NAME, orgId: "org-a" });
+    await vend({}, { ledgerBroker: true }, NAME);
+    expect(rolePolicies()).toEqual(LEDGER_STATEMENTS);
+  });
+
+  test("an id equal to the name, without the seeded record, gets nothing of it", async () => {
+    serve(pointerRow());
+    const result = await vend({}, { ledgerBroker: true }, NAME);
+    expect(result.credentials).not.toBeNull();
+    expect(rolePolicies()).toEqual(LEDGER_STATEMENTS);
+  });
+
+  test("an id equal to the name over the seeded record's fields gets nothing of it", async () => {
+    serve(seededRow({ agentId: RECORD_ID }));
+    await vend({}, { ledgerBroker: true }, NAME);
+    expect(rolePolicies()).toEqual(LEDGER_STATEMENTS);
+  });
+
+  test.each([
+    ["another name", { name: "demo-echo-agent" }],
+    ["a name that only contains it", { name: `${NAME}-2` }],
+    ["another organisation", { orgId: "org-a" }],
+    ["another creator", { createdBy: "user-1" }],
+    ["no creator", { createdBy: undefined }],
+    ["another kind", { citadelKind: "tool" }],
+    ["a code key of another record", { codeKey: `agents/other/${MODULE}` }],
+    ["a code key of another module", { codeKey: `agents/${RECORD_ID}/x.py` }],
+    ["the row of another id", { agentId: "recOther" }],
+  ])("a seeded-looking row with %s gets nothing of it", async (_why, over) => {
+    serve(seededRow(over));
+    await vend({}, { ledgerBroker: true }, RECORD_ID);
+    expect(rolePolicies()).toEqual(LEDGER_STATEMENTS);
+  });
+
+  test("the request cannot make the grant: fields it carries are ignored", async () => {
+    serve(seededRow({ orgId: "org-a", createdBy: "user-1" }));
+    await vend(
+      {},
+      {
+        ledgerBroker: true,
+        name: NAME,
+        createdBy: "seedConfig",
+        orgId: SEED_ORG,
+      },
+      RECORD_ID,
+    );
+    expect(rolePolicies()).toEqual(LEDGER_STATEMENTS);
+  });
+
   test("no other agent gets it", async () => {
+    serve({
+      agentId: "some-other-agent",
+      orgId: SEED_ORG,
+      name: "demo-echo-agent",
+    });
     await vend({}, { ledgerBroker: true }, "some-other-agent");
     expect(rolePolicies()).toEqual(LEDGER_STATEMENTS);
   });
 
-  test("an agent whose id only contains the fixture id gets nothing of it", async () => {
-    await vend({}, { ledgerBroker: true }, "smoke-idempotency-agent-2");
-    expect(rolePolicies()).toEqual(LEDGER_STATEMENTS);
+  test("a vend that declares a data store never gets it", async () => {
+    const result = await vend(
+      { dataStores: ["ds-a"] },
+      { ledgerBroker: true },
+      RECORD_ID,
+    );
+    expect(result.credentials).toBeNull();
+    expect(mockEnsureRole).not.toHaveBeenCalled();
   });
 
   test("nothing without the table configured (production)", async () => {
     delete process.env.SMOKE_MARKER_TABLE_NAME;
-    await vend({}, { ledgerBroker: true }, "smoke-idempotency-agent");
+    await vend({}, { ledgerBroker: true }, RECORD_ID);
     expect(rolePolicies()).toEqual(LEDGER_STATEMENTS);
   });
 });

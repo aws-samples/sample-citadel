@@ -228,7 +228,14 @@ It is outside the `citadel-cap-` family, so no integration role can call it.
 
 The seeded smoke agent keeps `credentialMode: none`. Its tool writes the marker
 row with its own session, which the vender gives `dynamodb:PutItem` on the
-smoke table for that one agent id, and only where the table exists (non-prod).
+smoke table for that one seeded agent, and only where the table exists
+(non-prod). Dispatch passes the agent's registry record id, so the vender
+decides from the agent's own stored row, never from the id or any other field
+of the request: the row must be the canonical row the seeder writes (key equal
+to the id asked for, name `smoke-idempotency-agent`, `createdBy` `seedConfig`,
+kind `agent`, the All Organizations scope, and the `codeKey` the seeder scopes
+by that id). The thin pointer row under the name, a tenant agent of the same
+name, and any other row get nothing.
 
 ## Failure matrix
 
@@ -281,8 +288,8 @@ A dedicated, non-prod-only diagnostic fixture closes that gap:
   created only in non-prod. The grant on it is `dynamodb:PutItem` ONLY — no
   Get/Query/Scan/Update/Delete, no wildcard, no path to any product table. The
   smoke tool runs in the agent child, which has no worker credential, so the
-  credential vender adds that statement to the session of
-  `smoke-idempotency-agent` and no other agent (`SMOKE_MARKER_TABLE_NAME`, set
+  credential vender adds that statement to the session of the seeded
+  `smoke-idempotency-agent` record and no other agent (`SMOKE_MARKER_TABLE_NAME`, set
   by the stack outside production), and the agent boundary allows `PutItem` on
   `citadel-smoke-idempotency-*` only.
 

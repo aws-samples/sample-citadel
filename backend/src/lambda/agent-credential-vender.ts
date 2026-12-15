@@ -58,6 +58,16 @@
  * system agents belong to no tenant. The session holds nothing for the ledger
  * table. The seeded smoke agent, and only it, also gets `dynamodb:PutItem` on
  * the non-production smoke marker table when SMOKE_MARKER_TABLE_NAME is set.
+ *
+ * CIT-836: dispatch passes the agent's registry record id, not its name, so the
+ * smoke grant is decided from the agent record the vend has already loaded and
+ * checked against the organisation, never from the id or any other field of the
+ * request. The record must be the one the seeder writes: the agent's own row
+ * (its key is the id asked for), the smoke agent's name, `createdBy` the
+ * seeder, kind `agent`, the all-organisations scope (a tenant cannot write it)
+ * and the code key the seeder scopes by the same id (`isSeededSmokeAgentRow`).
+ * The thin pointer row under the name, a tenant agent of the same name, and a
+ * row of any other shape get nothing.
  */
 
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
@@ -83,7 +93,11 @@ import {
   AgentPermissions,
   type ToolLedgerGrants,
 } from "../utils/policy-helpers";
-import { SMOKE_FIXTURE_AGENT_ID } from "../utils/tool-ledger-broker";
+import {
+  SEEDER_CREATED_BY,
+  SMOKE_FIXTURE_AGENT_ID,
+  SMOKE_FIXTURE_MODULE_FILENAME,
+} from "../utils/tool-ledger-broker";
 import { SEED_SCOPE_ORG_ID } from "../utils/seed-scope";
 import { computeModelResources } from "../utils/model-permission-resources";
 import { sessionPolicyRefusal } from "../utils/session-policy";
@@ -243,13 +257,39 @@ async function resolveModelResources(
 /** Thrown internally to short-circuit to the fail-closed error response. */
 class OrgScopeError extends Error {}
 
-async function getAgentOrgId(agentId: string): Promise<string | null> {
-  if (!AGENT_CONFIG_TABLE) return null;
+/** The agent's row in the agent config cache table, or undefined. */
+async function getAgentRow(
+  agentId: string,
+): Promise<Record<string, unknown> | undefined> {
+  if (!AGENT_CONFIG_TABLE) return undefined;
   const result = await dynamodb.send(
     new GetCommand({ TableName: AGENT_CONFIG_TABLE, Key: { agentId } }),
   );
-  const orgId = result.Item?.orgId;
-  return typeof orgId === "string" && orgId ? orgId : null;
+  return result.Item as Record<string, unknown> | undefined;
+}
+
+/**
+ * True only for the row the seeder writes for the smoke agent
+ * (`_write_canonical_and_pointer` in arbiter/seedConfig/index.py): the
+ * canonical row keyed by the record id, in the all-organisations scope.
+ * Decided from the stored row alone, so nothing the caller sends can matter.
+ * The thin pointer under the name has no `name`, `createdBy` or `codeKey`, so
+ * it never qualifies; neither does a tenant row, which carries its tenant's
+ * `orgId`.
+ */
+function isSeededSmokeAgentRow(
+  agentId: string,
+  row: Record<string, unknown> | undefined,
+): boolean {
+  return (
+    row !== undefined &&
+    row.agentId === agentId &&
+    row.orgId === SEED_SCOPE_ORG_ID &&
+    row.name === SMOKE_FIXTURE_AGENT_ID &&
+    row.createdBy === SEEDER_CREATED_BY &&
+    row.citadelKind === "agent" &&
+    row.codeKey === `agents/${agentId}/${SMOKE_FIXTURE_MODULE_FILENAME}`
+  );
 }
 
 /** Returns orgId and tags from the agent config cache table. */
@@ -308,8 +348,13 @@ async function assertSameOrgOrThrow(
   requestOrg: string,
   permissions: AgentPermissions,
   allowSeedScope = false,
-): Promise<Map<string, Record<string, unknown>>> {
-  const agentOrgId = await getAgentOrgId(agentId);
+): Promise<{
+  integrationRows: Map<string, Record<string, unknown>>;
+  agentRow: Record<string, unknown> | undefined;
+}> {
+  const agentRow = await getAgentRow(agentId);
+  const orgValue = agentRow?.orgId;
+  const agentOrgId = typeof orgValue === "string" && orgValue ? orgValue : null;
   // CIT-834: a seeded system agent has no tenant. Only a vend that declares
   // nothing (the ledger-only session) may accept its sentinel as the org.
   const seedAgent = allowSeedScope && agentOrgId === SEED_SCOPE_ORG_ID;
@@ -339,7 +384,7 @@ async function assertSameOrgOrThrow(
     }
     rows.set(intId, row);
   }
-  return rows;
+  return { integrationRows: rows, agentRow };
 }
 
 /** Statuses of a broker integration that may be called (as the broker's own check). */
@@ -460,7 +505,7 @@ export async function handler(
   }
 
   try {
-    const integrationRows = await assertSameOrgOrThrow(
+    const { integrationRows, agentRow } = await assertSameOrgOrThrow(
       agentId,
       org,
       permissions,
@@ -500,13 +545,14 @@ export async function handler(
 
     // CIT-834: the ledger grants come from this function's configuration. The
     // broker statement is in every vend so the role's one inline policy never
-    // loses it to a concurrent vend; the smoke table is the fixture agent's.
+    // loses it to a concurrent vend; the smoke table is the seeded smoke agent's
+    // (decided from its verified record, CIT-836).
     const ledgerGrants: ToolLedgerGrants = {};
     if (ledgerFunction) {
       ledgerGrants.ledgerBrokerArn = `arn:aws:lambda:${region}:${accountId}:function:${ledgerFunction}`;
     }
     const smokeTable = process.env.SMOKE_MARKER_TABLE_NAME;
-    if (smokeTable && agentId === SMOKE_FIXTURE_AGENT_ID) {
+    if (smokeTable && isSeededSmokeAgentRow(agentId, agentRow)) {
       ledgerGrants.smokeMarkerTableArn = `arn:aws:dynamodb:${region}:${accountId}:table/${smokeTable}`;
     }
     const policies = [
