@@ -279,3 +279,8 @@ memory). `dependency_check` reported zero known advisories for every one
 of these exact versions at pin time. If you bump these here, re-run
 `npm install` to resolve the new version and `npm audit` to confirm
 zero vulnerabilities before pinning it.
+
+The Security Scan job of `.github/workflows/ci.yml` audits this lockfile on
+every run with `scripts/smoke/release-path/.audit-ci.json` (CIT-843). Its
+allowlist is empty; an entry needs a justification and a review date in
+`audit-ci-allowlist-justifications.md`.

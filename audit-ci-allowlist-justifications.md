@@ -11,6 +11,9 @@ audit-ci rejects any key it does not know (`Unknown argument: _comment`), so the
 `frontend/.audit-ci.json` is the frontend-scoped gate (finding 9c287884): the frontend
 lockfile is audited on its own, with its own allowlist, which is empty today.
 
+`scripts/smoke/release-path/.audit-ci.json` does the same for the release-path smoke harness
+lockfile (CIT-843): the Security Scan job audits it with `--directory`, and its allowlist is empty today.
+
 ## GHSA-mh99-v99m-4gvg — brace-expansion (HIGH DoS via unbounded expansion) — RESOLVED, entry removed
 
 **Resolved (2026-08-12):** the last remaining blocker — the `aws-cdk-lib` bundled copy
