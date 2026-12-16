@@ -34,8 +34,10 @@ import {
 import type { APIGatewayProxyEventV2WithJWTAuthorizer } from "aws-lambda";
 
 import {
+  assertLiveHttpAuthority,
   extractOrgFromHttpEvent,
   isAdminFromHttpEvent,
+  LiveAuthorityError,
 } from "./utils/auth-http-event";
 import {
   badRequest,
@@ -233,6 +235,7 @@ export const handler = async (
   event: APIGatewayProxyEventV2WithJWTAuthorizer,
 ): Promise<HttpResponse> => {
   try {
+    await assertLiveHttpAuthority(event);
     switch (event.routeKey) {
       case "GET /budgets":
         return await handleListBudgets(event);
@@ -242,6 +245,7 @@ export const handler = async (
         return notFound();
     }
   } catch (err: unknown) {
+    if (err instanceof LiveAuthorityError) return forbidden(err.message);
     console.error("cost-budget-handler: unhandled error", {
       routeKey: event.routeKey,
       error: err instanceof Error ? err.message : String(err),
