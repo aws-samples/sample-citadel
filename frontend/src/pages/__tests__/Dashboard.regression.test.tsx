@@ -29,12 +29,11 @@ jest.mock('@/components/ChartSkeletons', () => ({
   ChartRow2Skeleton: () => <div data-testid="chart-row-2-skeleton" />,
   ChartRow3Skeleton: () => <div data-testid="chart-row-3-skeleton" />,
   ChartRow4Skeleton: () => <div data-testid="chart-row-4-skeleton" />,
-  CostChartRowSkeleton: () => <div data-testid="cost-chart-row-skeleton" />,
 }));
 jest.mock('../dashboard/ChartRow2', () => () => <div data-testid="chart-row-2" />);
 jest.mock('../dashboard/ChartRow3', () => () => <div data-testid="chart-row-3" />);
 jest.mock('../dashboard/ChartRow4', () => () => <div data-testid="chart-row-4" />);
-jest.mock('../dashboard/CostChartRow', () => () => <div data-testid="cost-chart-row" />);
+jest.mock('../dashboard/CostLink', () => () => <div data-testid="cost-link" />);
 jest.mock('recharts', () => ({
   ResponsiveContainer: ({ children }: any) => <div>{children}</div>,
   BarChart: ({ children }: any) => <div data-testid="bar-chart">{children}</div>,
@@ -124,8 +123,9 @@ describe('Dashboard page — regression', () => {
       expect(screen.getByTestId('chart-row-2')).toBeInTheDocument();
       expect(screen.getByTestId('chart-row-3')).toBeInTheDocument();
       expect(screen.getByTestId('chart-row-4')).toBeInTheDocument();
-      expect(screen.getByTestId('cost-chart-row')).toBeInTheDocument();
+      expect(screen.getByTestId('cost-link')).toBeInTheDocument();
     });
+    expect(screen.queryByTestId('cost-chart-row')).not.toBeInTheDocument();
   });
 
   test('renders banner component', () => {

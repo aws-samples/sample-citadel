@@ -18,6 +18,7 @@ export const ROUTE_PATHS = {
   team: '/team',
   approvals: '/approvals',
   observability: '/observability',
+  cost: '/cost',
 } as const;
 
 /** Map from sidebar nav item ID to route path */

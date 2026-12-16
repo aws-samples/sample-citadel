@@ -20,6 +20,7 @@ describe('ROUTE_PATHS', () => {
       team: '/team',
       approvals: '/approvals',
       observability: '/observability',
+      cost: '/cost',
     });
   });
 
@@ -55,6 +56,7 @@ describe('pathToNavId', () => {
     ['/implementation/p-1', 'agentic-studio'],
     ['/governance/ledger', 'governance'],
     ['/observability/trace/execution/e-1', 'observability'],
+    ['/cost', 'cost'],
   ])('keeps %s on %s', (path, id) => {
     expect(pathToNavId(path)).toBe(id);
   });

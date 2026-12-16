@@ -178,8 +178,10 @@ A sparse `BudgetIndex` GSI (only budget rows are projected) lets the hourly eval
 
 ## Frontend integration
 
+The org-wide cost views (cost over time, and cost by app, by model and by agent) are on the Cost page at `/cost`, which moved there from the dashboard's cost row in CIT-845. The page makes the same four calls the dashboard row made: `getSeries('org', undefined, 'day')` and `getSummary` for `app`, `model` and `agent`. It has no role flag; the backend still scopes every non-admin read to the caller's own organisation.
+
 `frontend/src/services/costService.ts` is the only client for this API. Unlike `appApiService` (AppSync/GraphQL, where Amplify attaches the Cognito token implicitly), this is a raw HTTP API — the client calls `fetchAuthSession()` and attaches `Authorization: Bearer <idToken>` explicitly on every request.
 
-The service degrades gracefully when `costApiUrl` isn't configured (a deployment or local-dev environment that hasn't threaded `TelemetryStack.costApiUrl` through `aws-exports.json` yet): every method resolves to `{ available: false, reason: 'unconfigured' }` instead of throwing or issuing a fetch to a placeholder origin, and the dashboard cost panels (`CostChartRow`, the per-app panel in `AppApiDashboard`) render nothing rather than an error state.
+The service degrades gracefully when `costApiUrl` isn't configured (a deployment or local-dev environment that hasn't threaded `TelemetryStack.costApiUrl` through `aws-exports.json` yet): every method resolves to `{ available: false, reason: 'unconfigured' }` instead of throwing or issuing a fetch to a placeholder origin, and the per-app panel in `AppApiDashboard` renders nothing rather than an error state. The Cost page (`/cost`, `frontend/src/pages/Cost.tsx`, in the Operations group of the side navigation) shows a status message that cost reporting is not configured and makes no request; the dashboard's link to that page (`CostLink`) is hidden.
 
 Config plumbing: `TelemetryStack.costApiUrl` → `FrontendStackProps.costApiUrl` → `frontend-stack.ts`'s `frontendConfig.aws_cost_api_url` (rides the existing `aws-exports.json` deployment) → `frontend/src/config/awsExportsConfig.ts`'s `convertAWSExportsToConfig` → `AmplifyConfig.costApiUrl` (`server.ts`) → `costService.ts`.

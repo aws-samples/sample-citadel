@@ -32,6 +32,7 @@ import { GovernanceIamTrustPath } from './pages/governance/IamTrustPath';
 import { GovernanceEvalComparison } from './pages/governance/EvalComparison';
 import { GovernanceApprovalPolicies } from './pages/governance/ApprovalPolicies';
 import { Observability } from './pages/Observability';
+import { Cost } from './pages/Cost';
 import { NotFound } from './components/NotFound';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { RequireAdmin, RequirePlatformAdmin } from './components/RequireAdmin';
@@ -281,6 +282,7 @@ function App() {
               />
               <Route path="/observability" element={<Observability />} />
               <Route path="/observability/trace/:kind/:id" element={<Observability />} />
+              <Route path="/cost" element={<Cost />} />
               <Route path="/implementation/:projectId" element={<ImplementationRoute />} />
               <Route path="*" element={<NotFound />} />
             </Routes>
