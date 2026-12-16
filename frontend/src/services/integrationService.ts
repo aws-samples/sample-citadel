@@ -13,6 +13,8 @@ export interface Integration {
   pricing: "free" | "paid" | "freemium";
   setupComplexity: "easy" | "medium" | "advanced";
   protocol?: string;
+  /** The connector's own name, shown as a secondary label (CIT-846). */
+  connectorName?: string;
 }
 
 // Mock data - will be replaced with AppSync queries later

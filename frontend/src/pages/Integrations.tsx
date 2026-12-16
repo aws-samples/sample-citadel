@@ -56,6 +56,10 @@ interface Integration extends Partial<BackendIntegration> {
   pricing: "free" | "paid" | "freemium";
   setupComplexity: "easy" | "medium" | "advanced";
   protocol?: string;
+  /** The connector's own name, the card's secondary label (CIT-846). */
+  connectorName?: string;
+  /** The description the row itself carries, not the fallback text (CIT-846). */
+  ownDescription?: string;
   integrationId?: string;
   integrationType?: string;
   orgId?: string;
@@ -165,8 +169,18 @@ const mapBackendToUIIntegration = (backend: BackendIntegration, index: number): 
   return {
     id: String(index + 1),
     integrationId: backend.integrationId,
-    name: connectorDef?.name ?? backend.name ?? backend.integrationType,
-    description: connectorDef?.description ?? `${backend.integrationType} integration`,
+    // The integration's own name leads; the connector's name is a secondary
+    // label (CIT-846).
+    name: backend.name || connectorDef?.name || backend.integrationType,
+    connectorName: connectorDef?.name,
+    description:
+      backend.description?.trim() ||
+      (isBrokerIntegration(backend.integrationType, backend.config)
+        ? connectorDef?.brokerDescription
+        : undefined) ||
+      connectorDef?.description ||
+      `${backend.integrationType} integration`,
+    ownDescription: backend.description ?? '',
     category: connectorDef?.category ?? "other",
     provider: connectorDef?.provider ?? "Unknown",
     status: mapBackendStatus(backend.status),
@@ -201,6 +215,8 @@ export function Integrations() {
   const [configDialogOpen, setConfigDialogOpen] = useState(false);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [selectedIntegration, setSelectedIntegration] = useState<Integration | null>(null);
+  // True when the dialog was opened by the card's Edit button (CIT-846).
+  const [editing, setEditing] = useState(false);
   const [, setActionLoading] = useState<string | null>(null);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   
@@ -281,6 +297,15 @@ export function Integrations() {
         integrationId: selectedIntegration.integrationId,
         config
       };
+
+      // Name and description go only when they changed (CIT-846): the form
+      // opens with the integration's own values.
+      if (formData.name && formData.name !== selectedIntegration.name) {
+        updatePayload.name = formData.name;
+      }
+      if (formData.description !== undefined) {
+        updatePayload.description = formData.description;
+      }
       
       // Only update credentials if any were provided (non-empty credentials object)
       if (Object.keys(formData.credentials).length > 0) {
@@ -337,7 +362,8 @@ export function Integrations() {
         integrationType: selectedConnectorType.id,
         orgId,
         config,
-        credentials: formData.credentials
+        credentials: formData.credentials,
+        ...(formData.description ? { description: formData.description } : {})
       };
       
       const result = await integrationServiceBackend.createIntegration(integrationInput);
@@ -510,6 +536,13 @@ export function Integrations() {
 
   const handleConfigureClick = (integration: Integration) => {
     setSelectedIntegration(integration);
+    setEditing(false);
+    setConfigDialogOpen(true);
+  };
+
+  const handleEditClick = (integration: Integration) => {
+    setSelectedIntegration(integration);
+    setEditing(true);
     setConfigDialogOpen(true);
   };
 
@@ -743,6 +776,7 @@ export function Integrations() {
                     authMethod={authMethod}
                     isCapabilityBroker={isBrokerIntegration(integration.integrationType, integration.config)}
                     onConfigure={(integration) => handleConfigureClick(integration as Integration)}
+                    onEdit={(integration) => handleEditClick(integration as Integration)}
                     onTest={(integration) => handleTest(integration as Integration)}
                     onConnect={(integration) => handleConnect(integration as Integration)}
                     onDisconnect={(integration) => handleDisconnect(integration as Integration)}
@@ -835,7 +869,7 @@ export function Integrations() {
                 const Icon = getIconComponent(selectedIntegration.icon);
                 return <Icon className="size-5" />;
               })()}
-              Configure {selectedIntegration?.name}
+              {editing ? 'Edit' : 'Configure'} {selectedIntegration?.name}
             </DialogTitle>
             <DialogDescription className="text-muted-foreground">
               Update your {selectedIntegration?.name} integration settings. Credentials are masked for security - leave them as-is to keep existing values, or enter new ones to update.
@@ -889,6 +923,7 @@ export function Integrations() {
                 
                 const initialValues = {
                   name: selectedIntegration.name,
+                  description: selectedIntegration.ownDescription ?? '',
                   credentials: initialCredentials,
                   config: parsedConfig || {}
                 };

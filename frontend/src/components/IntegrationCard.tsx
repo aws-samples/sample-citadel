@@ -9,6 +9,12 @@ interface IntegrationCardProps {
   icon: LucideIcon;
   statusIcon: LucideIcon;
   onConfigure: (integration: Integration) => void;
+  /**
+   * Opens the edit form (name, description and the connector's settings).
+   * The card offers Edit wherever it does not already offer Configure, so
+   * every integration can be changed in every state (CIT-846).
+   */
+  onEdit?: (integration: Integration) => void;
   onTest?: (integration: Integration) => void;
   onConnect?: (integration: Integration) => void;
   onDisconnect?: (integration: Integration) => void;
@@ -70,6 +76,7 @@ export function IntegrationCard({
   icon: Icon,
   statusIcon: StatusIcon,
   onConfigure,
+  onEdit,
   onTest,
   onConnect,
   onDisconnect,
@@ -87,6 +94,11 @@ export function IntegrationCard({
   const showConnectButton =
     !isCapabilityBroker && (backendStatus === 'TESTED' || backendStatus === 'DISCONNECTED');
   const showDisconnectButton = backendStatus === 'CONNECTED';
+  const editButton = onEdit ? (
+    <Button variant="outline" size="sm" onClick={() => onEdit(integration)}>
+      Edit
+    </Button>
+  ) : null;
   
   return (
     <Card className="hover:shadow-lg transition-shadow bg-card border border-border">
@@ -106,6 +118,10 @@ export function IntegrationCard({
                 )}
               </CardTitle>
               <p className="text-xs text-muted-foreground">
+                {integration.connectorName && (
+                  <span className="font-medium">{integration.connectorName}</span>
+                )}
+                {integration.connectorName && ' · '}
                 by {integration.provider}
               </p>
             </div>
@@ -204,6 +220,7 @@ export function IntegrationCard({
               <Button size="sm" className="flex-1" onClick={() => onTest?.(integration)}>
                 Test Connection
               </Button>
+              {editButton}
               {onDelete && (
                 <Button variant="destructive" size="sm" onClick={() => onDelete(integration)}>
                   Delete
@@ -215,6 +232,7 @@ export function IntegrationCard({
               <Button size="sm" className="flex-1" onClick={() => onConnect?.(integration)}>
                 Connect
               </Button>
+              {editButton}
               {onDelete && (
                 <Button variant="destructive" size="sm" onClick={() => onDelete(integration)}>
                   Delete

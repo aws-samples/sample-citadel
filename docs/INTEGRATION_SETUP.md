@@ -283,10 +283,22 @@ Execute custom business logic via Lambda functions as MCP tools.
 - Citadel creates no secret, no SSM parameters and no gateway target, and emits no `integration.connect.requested` event. The row starts `CONFIGURED`, which a broker already accepts.
 - Citadel creates the role `citadel-int-<integrationId>`, which may call that one broker's function URL (`lambda:InvokeFunctionUrl`) and nothing else. Deleting the integration deletes the role. Any other Lambda ARN gets no role and takes the gateway path above.
 - **Test Connection** reads the broker's function URL configuration (`lambda:GetFunctionUrlConfig`) and passes when the broker exists and its URL requires `AWS_IAM` signing. It moves the integration to `TESTED`. It does not call the broker, so it proves that the broker is deployed and locked, not that a call works. There is no Connect step: `connectIntegration` is refused for a broker integration, and a `CONFIGURED` or `TESTED` one is already usable.
-- An update may change the broker's keys or point the integration at another broker. Pointing it at a function that is not a broker is refused: create a new integration instead.
+- An update may change the broker's keys or point the integration at another broker. Pointing it at a function that is not a broker is refused: create a new integration instead. An update checks the configuration as a create does: the `config` must be a JSON object, and the stored keys merged with it must still hold the broker's `lambdaArn`; otherwise it fails with `Invalid configuration` before any write. Keys are merged: an update never removes a stored key. An update also takes `name` and `description` (see [Name and description](#name-and-description-of-an-integration-cit-846)).
 - An integration that names a broker only by a wrong account, region or environment is not a broker integration, so it fails validation as a gateway integration would.
 
 In the console the Lambda form switches to broker mode as soon as the ARN looks like `citadel-cap-<name>-<environment>`: it hides the execution role, tool schema and region, and shows one JSON field for the broker's keys. The form shows no Authentication heading in this mode. A refused create is shown as an alert inside the open dialog. After Test Connection the banner says the broker needs no Connect step, and the card of a broker integration never offers a Connect button.
+
+### Name and description of an integration (CIT-846)
+
+Every integration has a `name` and an optional `description`, set on `createIntegration` and changed with `updateIntegration`. A description is text of at most 500 characters. The server trims it, and refuses a longer value or a value that is not text before any write. On `updateIntegration`, an empty string removes the stored description and an omitted `description` keeps it.
+
+In the console, the card of an integration shows:
+
+- its own name as the title, and the connector's name (for example `AWS Lambda`) as a secondary label next to the provider;
+- its own description. When it has none, a capability broker integration shows one sentence on what a broker does, and any other integration shows the connector's generic description;
+- **Edit** on a card that offers Test Connection or Connect, so a tested capability broker integration can be changed. A card in `CREATED` or `CONNECTED` state offers **Configure** for the same form.
+
+The edit form opens with the integration's own name, description and settings, and sends `name` or `description` only when it changed. A capability broker's edit goes through the same checks as any update: the caller holds `registry:update` (architects and admins), and the integration belongs to the caller's organisation (a platform admin is confined to its own organisation, as the role-gate mode sets). A broker edit sends no credentials, and the backend ignores any it receives.
 
 ```graphql
 mutation {
