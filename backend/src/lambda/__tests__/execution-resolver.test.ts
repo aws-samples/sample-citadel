@@ -908,6 +908,34 @@ describe("execution-resolver", () => {
       expect(detail.workflowId).toBe("wf-1");
     });
 
+    // CIT-840: the step runner follows the snapshots on the row, so a row
+    // written without them lets an edit after this PUBLISHED check change
+    // the run. Both attributes must be stored, byte for byte.
+    test("stores the workflow definition and configuration as snapshots on the execution row", async () => {
+      const configuration = JSON.stringify({ model: "m-1" });
+      ddbMock.on(GetCommand).resolves({
+        Item: { ...publishedWorkflow, configuration },
+      });
+      ddbMock.on(PutCommand).resolves({});
+
+      await invoke(makeEvent("startExecution", { workflowId: "wf-1" }));
+
+      const item = ddbMock.commandCalls(PutCommand)[0].args[0].input.Item!;
+      expect(item.workflowDefinitionSnapshot).toBe(publishedWorkflow.definition);
+      expect(item.workflowConfigurationSnapshot).toBe(configuration);
+    });
+
+    test("stores an empty configuration snapshot when the workflow has none", async () => {
+      ddbMock.on(GetCommand).resolves({ Item: publishedWorkflow });
+      ddbMock.on(PutCommand).resolves({});
+
+      await invoke(makeEvent("startExecution", { workflowId: "wf-1" }));
+
+      const item = ddbMock.commandCalls(PutCommand)[0].args[0].input.Item!;
+      expect(item.workflowDefinitionSnapshot).toBe(publishedWorkflow.definition);
+      expect(item.workflowConfigurationSnapshot).toBe("{}");
+    });
+
     // Chatter-producer stamping fix (remaining-producers sweep): the
     // publisher refuses to forward any EventBridge detail lacking orgId.
     // execution.start.requested previously carried only

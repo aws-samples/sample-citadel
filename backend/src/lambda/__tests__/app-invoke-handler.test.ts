@@ -218,6 +218,51 @@ describe("handler happy path", () => {
     expect(detail.correlationId).toBe("evt-1");
   });
 
+  // CIT-840: startExecution pins the run to the workflow's definition and
+  // configuration (execution-resolver.ts workflowDefinitionSnapshot /
+  // workflowConfigurationSnapshot). Without them the step runner falls back
+  // to the LIVE workflow row, so an edit after the PUBLISHED check changes
+  // the nodes of an in-flight public app invoke.
+  test("pins the execution to the workflow definition and configuration read at invoke time", async () => {
+    const { GetCommand } = jest.requireActual("@aws-sdk/lib-dynamodb");
+    const definition = JSON.stringify({
+      nodes: [{ id: "n1", agentId: "agent-1" }],
+    });
+    const configuration = JSON.stringify({ retries: 2 });
+    ddbMock.on(QueryCommand).resolves({ Items: [makeAppMetadata()] });
+    ddbMock.on(GetCommand).resolves({
+      Item: makeWorkflow({ definition, configuration }),
+    });
+    ddbMock.on(PutCommand).resolves({});
+    ebMock
+      .on(PutEventsCommand)
+      .resolves({ FailedEntryCount: 0, Entries: [{ EventId: "e1" }] });
+
+    await handler(makeEvent({ workflowId: WORKFLOW_ID }));
+
+    const execItem = ddbMock.commandCalls(PutCommand)[0].args[0].input
+      .Item as Record<string, unknown>;
+    expect(execItem.workflowDefinitionSnapshot).toBe(definition);
+    expect(execItem.workflowConfigurationSnapshot).toBe(configuration);
+  });
+
+  test("snapshots an empty configuration as {} like startExecution", async () => {
+    const { GetCommand } = jest.requireActual("@aws-sdk/lib-dynamodb");
+    ddbMock.on(QueryCommand).resolves({ Items: [makeAppMetadata()] });
+    ddbMock.on(GetCommand).resolves({ Item: makeWorkflow() });
+    ddbMock.on(PutCommand).resolves({});
+    ebMock
+      .on(PutEventsCommand)
+      .resolves({ FailedEntryCount: 0, Entries: [{ EventId: "e1" }] });
+
+    await handler(makeEvent({ workflowId: WORKFLOW_ID }));
+
+    const execItem = ddbMock.commandCalls(PutCommand)[0].args[0].input
+      .Item as Record<string, unknown>;
+    expect(execItem.workflowConfigurationSnapshot).toBe("{}");
+    expect(typeof execItem.workflowDefinitionSnapshot).toBe("string");
+  });
+
   test("uses resources[0] as appId and ignores any appId in the body", async () => {
     const { GetCommand } = jest.requireActual("@aws-sdk/lib-dynamodb");
     ddbMock.on(QueryCommand).callsFake((input) => {

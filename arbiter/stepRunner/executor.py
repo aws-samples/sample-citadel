@@ -1280,7 +1280,18 @@ def start_execution(execution_id: str, workflow_id: str) -> None:
     if execution.get('status') in ('running', 'completed', 'failed', 'cancelled'):
         return
 
-    definition = _parse_definition(workflow)
+    # CIT-840: the nodes, edges and configuration come from the snapshot the
+    # execution row carries (live row only for a pre-snapshot execution), so
+    # an edit between the row write and this start does not change what runs
+    # first. The timeout pin below stays on the live row: the snapshot does
+    # not hold it.
+    if execution.get('workflowDefinitionSnapshot') is not None:
+        pinned_workflow = _load_workflow_for_execution(execution)
+    else:
+        # Pre-snapshot execution: reuse the live row read above.
+        _emit_metric('WorkflowPinFallback', 1, 'Count')
+        pinned_workflow = workflow
+    definition = _parse_definition(pinned_workflow)
     nodes = definition.get('nodes', [])
     edges = definition.get('edges', [])
 
@@ -1341,7 +1352,7 @@ def start_execution(execution_id: str, workflow_id: str) -> None:
 
     # Find and invoke root nodes
     root_ids = find_root_nodes(nodes, edges)
-    configuration = workflow.get('configuration', '{}')
+    configuration = pinned_workflow.get('configuration', '{}')
     if isinstance(configuration, str):
         configuration = json.loads(configuration)
 
