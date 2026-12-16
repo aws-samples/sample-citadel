@@ -66,6 +66,10 @@ import {
   readDeclaredIntegrations,
   storedDeclaredIntegrations,
 } from "../utils/agent-declared-integrations";
+import {
+  descriptorHoldsConfig,
+  humanDescriptionForSave,
+} from "../utils/agent-record-description";
 import { enforceTagPolicy } from "./tag-policy-check";
 import {
   computeTrustPath,
@@ -1590,6 +1594,19 @@ export async function updateAgentConfigRegistry(
     declaredPatch = declaredIntegrationsPatch(storedMeta, declaredIntegrations);
   }
 
+  // CIT-851: a record whose descriptor holds the configuration keeps its human
+  // description in the record's `description`; the form's config JSON never
+  // goes there. A legacy record (no descriptor config) keeps the config blob.
+  // An Activate without a config leaves the stored description as it is.
+  const recordDescription =
+    input.config !== undefined && descriptorHoldsConfig(storedMeta)
+      ? humanDescriptionForSave({
+          formConfig: input.config,
+          existingDescription: existing.description,
+          descriptor: storedMeta,
+        })
+      : newConfig;
+
   // Desired Registry status computed up-front: the lazy trust-path attestation
   // below only fires on the APPROVED (activation) transition, and the gate
   // further down consumes the same value.
@@ -1898,7 +1915,7 @@ export async function updateAgentConfigRegistry(
         input.agentId,
         {
           name: (parsedNewConfig.name as string | undefined) || existing.name,
-          description: newConfig,
+          description: recordDescription,
           customMetadata: updatedMeta,
         },
       );
@@ -1917,7 +1934,7 @@ export async function updateAgentConfigRegistry(
 
   const record = await registryService.updateResource("agent", input.agentId, {
     name: (parsedNewConfig.name as string | undefined) || existing.name,
-    description: newConfig,
+    description: recordDescription,
     customMetadata: updatedMeta,
   });
 

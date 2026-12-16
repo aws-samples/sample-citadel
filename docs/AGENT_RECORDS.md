@@ -226,6 +226,15 @@ the details view shows what the brokers enforce. The save returns the agent
 with its settled `registryStatus`, which the Agent Catalog shows on the card
 while its own list read, taken from the projection, is still older than the
 save.
+A record whose descriptor holds the configuration (every fabricated agent) keeps
+its human description as plain text in the record's `description`, and
+`updateAgentConfig` never writes the form's config JSON there (CIT-851). A save
+that sends a config writes the config's own `description` when it is plain
+text; otherwise it keeps the stored description when that is plain text,
+restores it from the descriptor's `manifest.description` or
+`config.description` when the stored value is JSON, and leaves it as it is when
+none is plain. A legacy record with no descriptor `config` keeps the config JSON
+in its description, as before.
 
 `updateToolConfig` and `deleteToolConfig` on the Registry path apply the same
 rule to a `DRAFT` tool (`Tool config not found`; CIT-767, CIT-822). The other by-id agent writes apply the
