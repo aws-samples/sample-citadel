@@ -27,6 +27,7 @@ import type {
 } from '../services/approvalsService';
 import { ApprovalDecisionDialog } from '../components/ApprovalDecisionDialog';
 import { BulkApprovalDialog } from '../components/BulkApprovalDialog';
+import { CodeValidationNotice } from '../components/CodeValidationNotice';
 import { useBulkApproval } from '../hooks/useBulkApproval';
 
 const MAX_BULK_SELECTION = 25;
@@ -256,6 +257,7 @@ export function ApprovalsPage() {
                 <TableHead>Organisation</TableHead>
                 <TableHead>Submitted</TableHead>
                 <TableHead>Submitted by</TableHead>
+                <TableHead>Code check</TableHead>
                 <TableHead>Actions</TableHead>
               </TableRow>
             </TableHeader>
@@ -282,6 +284,9 @@ export function ApprovalsPage() {
                     {relativeTime(record.submittedAt)}
                   </TableCell>
                   <TableCell>{record.createdBy}</TableCell>
+                  <TableCell>
+                    <CodeValidationNotice validation={record.codeValidation} />
+                  </TableCell>
                   <TableCell>
                     <span className="inline-flex gap-2">
                       <Button

@@ -11,6 +11,7 @@ import {
 } from './ui/alert-dialog';
 import { Textarea } from './ui/textarea';
 import { Label } from './ui/label';
+import { CodeValidationNotice } from './CodeValidationNotice';
 import type { PendingApprovalItem, ApprovalDecision } from '../services/approvalsService';
 
 export interface ApprovalDecisionDialogProps {
@@ -54,6 +55,8 @@ export const ApprovalDecisionDialog: React.FC<ApprovalDecisionDialogProps> = ({
               : `This will approve "${displayName}" and make it available for use.`}
           </AlertDialogDescription>
         </AlertDialogHeader>
+
+        <CodeValidationNotice validation={record.codeValidation} />
 
         {isReject && (
           <div className="flex flex-col gap-2">

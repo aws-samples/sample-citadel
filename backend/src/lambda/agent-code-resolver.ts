@@ -16,6 +16,13 @@ import {
 } from "../services/registry-service";
 import { resolveKind } from "../utils/citadel-kind";
 import {
+  buildStoredCodeValidation,
+  sameCodeValidation,
+  type CodeValidatorResult,
+  type StoredCodeValidation,
+} from "../utils/code-validation-findings";
+import { validateAgentCode } from "../utils/code-validator-client";
+import {
   assertMayWriteRecordById,
   callerMayReadRecordById,
 } from "../utils/record-visibility";
@@ -236,12 +243,22 @@ export async function invalidateApprovalForCodeChange(
  * (CIT-625). Re-reads the record so the write merges onto the latest metadata
  * (including the `codeUpdatedAt` stamp invalidateApprovalForCodeChange just
  * wrote). A no-op when the record already carries these exact values.
+ *
+ * `validation` (CIT-833, decision B) is the code validator's answer for the
+ * code whose digest is `codeSha256`. It is written in the SAME metadata
+ * write as the digest, as `codeValidation` with that digest, so a result
+ * never sits beside a digest it was not computed for. It replaces any earlier
+ * result. When the validator could not be reached (`unchecked`) a result that
+ * the record already holds for the same digest is kept, since the bytes are
+ * the same. Callers that pass no `validation` (the owner script) leave
+ * `codeValidation` as it is: a digest change then makes it stale on read.
  */
 export async function stampCodeBinding(
   agentId: string,
   codeKey: string,
   codeSha256: string,
   registryService: CodeBindingRegistry = getRegistryService(),
+  validation?: CodeValidatorResult,
 ): Promise<void> {
   const current = await registryService.getResource("agent", agentId);
   if (!current) {
@@ -263,8 +280,39 @@ export async function stampCodeBinding(
       `cannot stamp code digest for agent ${agentId}: record metadata is not a JSON object`,
     );
   }
-  const meta = existingMeta as AgentCustomMetadata;
-  if (meta.codeKey === codeKey && meta.codeSha256 === codeSha256) {
+  const meta = existingMeta as AgentCustomMetadata & {
+    codeValidation?: unknown;
+  };
+  const bindingUnchanged =
+    meta.codeKey === codeKey && meta.codeSha256 === codeSha256;
+
+  let nextValidation: StoredCodeValidation | undefined;
+  let validationChanged = false;
+  if (validation) {
+    const built = buildStoredCodeValidation(codeSha256, validation);
+    const held = meta.codeValidation as
+      { codeSha256?: unknown; status?: unknown } | undefined;
+    if (built.status === "unchecked") {
+      const heldForSameCode =
+        typeof held === "object" &&
+        held !== null &&
+        held.codeSha256 === codeSha256 &&
+        (held.status === "passed" || held.status === "findings");
+      if (heldForSameCode) {
+        nextValidation = undefined;
+      } else if (held === undefined) {
+        nextValidation = built;
+      } else {
+        nextValidation = built;
+        validationChanged = true;
+      }
+    } else {
+      nextValidation = built;
+      validationChanged = !sameCodeValidation(held, built);
+    }
+  }
+
+  if (bindingUnchanged && !validationChanged) {
     return;
   }
 
@@ -273,7 +321,8 @@ export async function stampCodeBinding(
       ...meta,
       codeKey,
       codeSha256,
-    }),
+      ...(nextValidation ? { codeValidation: nextValidation } : {}),
+    } as AgentCustomMetadata),
   });
 }
 
@@ -546,6 +595,21 @@ async function updateAgentCode(args: UpdateAgentCodeArgs, event: unknown) {
       throw err;
     }
 
+    // CIT-833 (decision B): run the code validator on the bytes that are about
+    // to be written and hashed, and record what it says. The answer is advice
+    // for the approver: nothing here refuses the save, and a validator that
+    // cannot be reached or that throws is recorded as "not checked".
+    let validation: CodeValidatorResult;
+    try {
+      validation = await validateAgentCode(code);
+    } catch (err) {
+      console.warn(
+        "code validator call threw; recording not checked",
+        err instanceof Error ? err.name : "error",
+      );
+      validation = { status: "unchecked", findings: [] };
+    }
+
     // Replacing the executable source of an approved agent invalidates its
     // approval (returns it to DRAFT) BEFORE the new code lands.
     await invalidateApprovalForCodeChange(agentId, rec);
@@ -564,7 +628,13 @@ async function updateAgentCode(args: UpdateAgentCodeArgs, event: unknown) {
     // worker's digest check runs against it (and a legacy record becomes
     // bound). Runs after the write: a failure here leaves a DRAFT record whose
     // digest does not match, which readers refuse until the update is retried.
-    await stampCodeBinding(agentId, keys.scopedKey, sha256Hex(code));
+    await stampCodeBinding(
+      agentId,
+      keys.scopedKey,
+      sha256Hex(code),
+      getRegistryService(),
+      validation,
+    );
 
     return {
       agentId,

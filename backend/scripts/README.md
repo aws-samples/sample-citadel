@@ -464,6 +464,18 @@ PERMISSIONS_BOUNDARY_ARN_DATASTORE=<citadel-boundary-ds-env policy arn> \
 
 Flags: `--table`, `--resolver-role-arn`, `--broker-role-arn` (all required; both roles must be roles of the account and not `citadel-agent-*`), `--data-store-id` (one store; no orphan listing), `--apply`, `--dry-run` (default). `--apply` needs `PERMISSIONS_BOUNDARY_ARN_DATASTORE`. The operator running it is not put in any trust policy: the trusted principals are exactly the two roles named. Idempotent: a second run finds every twin as it should be and changes nothing. Exit code 1 when a store failed.
 
+## backfill-code-validation (CIT-833)
+
+Records the code validator's result on existing agent records that have bound code and no result for their current digest, so the Approvals page does not show them as "code not checked". Procedure and what it writes: [docs/RUNBOOKS.md, Recording code validator results](../../docs/RUNBOOKS.md#recording-code-validator-results).
+
+```bash
+npm run agents:backfill-code-validation -- --environment <env> --region <region> \
+  --registry-id <id> --bucket <code bucket> [--function <name>] [--limit <n>]
+npm run agents:backfill-code-validation -- ... --apply --ledger <file>
+```
+
+Dry run by default (reads the registry; does not call the validator). It writes only `codeValidation`, only on DRAFT records, and never changes code, digest or status; APPROVED and PENDING_APPROVAL records are counted as `notDraft` and left alone. It never deletes. Exit codes: 0 nothing to fill; 1 failure; 3 a dry run found records `--apply` would fill. Tests: `backend/scripts/__tests__/backfill-code-validation.test.ts`.
+
 ## mint-import-invoke-roles (CIT-218, CIT-824)
 
 Makes the invoke role `citadel-imp-<recordId>` of each existing imported agent that has none. An import written after PR #1037 gets its role when the import resolver writes the record; a record imported before it has the platform-account marker (`invocation.platformTargetApproval`) but no role, and it fails to invoke until it has one. See [AGENT_IMPORT.md](../../docs/AGENT_IMPORT.md) and [POLICY_MANAGER.md](../../docs/POLICY_MANAGER.md#import-invoke-roles-cit-218).

@@ -896,6 +896,15 @@ The IAM grants follow the same rule (CIT-759). The worker role and the `getAgent
 
 `updateAgentCode` writes the new code to the scoped key and then re-stamps `codeKey` and `codeSha256` on the record, so an edited agent passes the digest check and an unbound record becomes bound on its first edit. The stamp is a content edit of the record: a record that was APPROVED or PENDING_APPROVAL is already returned to DRAFT by the approval invalidation that precedes the write. If the stamp fails, the update fails; the record's digest then does not match the new code and readers refuse it until the update is retried.
 
+### Code validator findings (CIT-833)
+
+A Code-tab save runs the fabricator's code validator (`arbiter/fabricator/code_validation.py`) on the text it is about to store and records the answer on the agent record. The approval page shows it. The answer is advice: a save is never refused because of it, an approval is never blocked by it, and the worker does not read it.
+
+- **Where it runs.** `updateAgentCode` calls the function `citadel-code-validator-<env>` (ArbiterStack; its role holds logs and traces only, it has no environment variable that names a table, bucket, key or credential (only the two Powertools logging settings), no trigger and no VPC) with the code text. Only the agent code resolver may invoke it. The call waits at most 10 seconds and sends at most 4 MiB.
+- **What is stored.** `codeValidation` in the record's custom metadata: `codeSha256` (the SHA-256 of the text that was validated), `status` (`passed`, `findings` or `unchecked`), `findings` (plain text, at most 10 of at most 300 characters; control, line-break and bidirectional-override characters are removed) and `checkedAt`. It is written in the same metadata write that stamps `codeKey` and `codeSha256`, so the validated, hashed and stored bytes are the same bytes. A later save replaces it. If the validator cannot be reached, the save succeeds, the record gets `unchecked`, and a result the record already holds for the same digest is kept.
+- **What the approval page shows.** `listPendingApprovals` returns `codeValidation { state findings checkedAt }` for agent records. `FINDINGS`: the findings are listed. `PASSED`: no findings. `STALE`: the stored digest is not the record's `codeSha256` (another writer changed the code after the check); no old finding is shown. `NOT_CHECKED`: no result, or the validator could not be reached. The Approvals table has a "Code check" column, and the approve and reject dialogs (single and bulk) show the same text. Findings are rendered as text, never as HTML.
+- **What it does not do.** It does not refuse a save or an approval. The validator states that it is not a sandbox; [RR-17](RISK_REGISTER.md) lists what it admits. Code written by the fabricator, the seeder or an owner script has no result until it is saved in the Code tab or the backfill script fills it ([RUNBOOKS.md](RUNBOOKS.md#recording-code-validator-results)).
+
 ### The `UnboundAgentCodeRefused` metric
 
 | Emitter | Namespace | Dimension |

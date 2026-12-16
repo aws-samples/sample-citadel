@@ -2880,6 +2880,22 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       conditionKeys: [],
       conditions: [],
     },
+    // CIT-833 (decision B): updateAgentCode calls the code validator function
+    // (ArbiterStack, `citadel-code-validator-<env>`) and records its findings.
+    // One action on that one function's exact ARN, no `:*` qualifier and no
+    // wildcard; the function has no data access. Confirmed via
+    // `npm run split:gates`.
+    {
+      effect: "Allow",
+      actions: ["lambda:InvokeFunction"],
+      resources: [
+        "arn:aws:lambda:us-west-2:000000000000:function:citadel-code-validator-dev",
+      ],
+      notActions: [],
+      notResources: [],
+      conditionKeys: [],
+      conditions: [],
+    },
     // GSI sourceProjectId-index added to AgentConfigTable; CDK's
     // grantReadData includes the index ARN for existing grantees.
     // Index data is a projection of the same table — same actions, no new

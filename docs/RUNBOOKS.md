@@ -1546,6 +1546,29 @@ For each record, in this order: (i) an APPROVED or PENDING_APPROVAL record goes 
 
 **Escalation.** A `failed` count that stays above 0 after a second run, or a ledger record with `target-exists-with-other-bytes`, goes to the platform on-call engineer. Record the environment, the counts and the ledger reason.
 
+<a id="recording-code-validator-results"></a>
+
+## Recording code validator results
+
+This is a one-time procedure per environment, not an alarm. A Code-tab save records the code validator's result on the agent record (CIT-833, [AGENT_RECORDS.md, Code validator findings](AGENT_RECORDS.md#code-validator-findings-cit-833)). A record whose code was saved before that change, or written by the fabricator, the seeder or an owner script, has no result and shows "code not checked" on the Approvals page. `backend/scripts/backfill-code-validation.ts` runs the validator on the stored code of those records and records the result.
+
+**What it writes.** Only `codeValidation` in the record's custom metadata, only on DRAFT records, merged onto the metadata the record holds when it is re-read just before the write. It does not change code, digest, status or any other field. An APPROVED or PENDING_APPROVAL record is never written, because the registry returns a record to DRAFT on any metadata edit; the script counts those as `notDraft`. They get a result at their next save. Filling them anyway would withdraw their approval or submission, which is the owner's decision.
+
+**Credentials.** Registry get, list and update; `s3:GetObject` on `agents/<recordId>/*` of the code bucket; `lambda:InvokeFunction` on `citadel-code-validator-<env>`. Never production credentials (the script refuses a name that starts with `prod`).
+
+**Dry run.** From `backend/` (reads the registry and writes nothing; it does not call the validator):
+
+```bash
+npm run agents:backfill-code-validation -- --environment <env> --region <region> \
+  --registry-id <registryId> --bucket <code bucket>
+```
+
+The summary counts `candidates` (bound agent records with no result for their current digest), `wouldFill` (DRAFT records `--apply` would fill) and `notDraft`. Exit codes: 0 nothing to fill; 1 an incomplete registry read, a failed write or a validator that could not be reached; 3 a dry run found records that `--apply` would fill.
+
+**Apply.** Add `--apply --ledger <file>`. Per record: read the object at the record's own `codeKey`; skip the record if its SHA-256 is not `codeSha256`; validate those bytes; write the result with that digest. A validator that cannot be reached stops the run without a write. The ledger (mode 0600) lists record id, status, digest and outcome, and no code text. A re-run starts from the current state.
+
+**Escalation.** A run that stops on an unreachable validator: check that `citadel-code-validator-<env>` exists (ArbiterStack) and that the operator may invoke it, then run again.
+
 <a id="platform-check"></a>
 
 ## Platform check (deploy verification under the strict live-membership mode)

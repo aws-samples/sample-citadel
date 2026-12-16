@@ -10,6 +10,20 @@ import { invalidate } from './queryCache';
 
 // --- Types ---
 
+/**
+ * What the code validator said about an agent's code, bound to the code's
+ * SHA-256 by the backend. STALE: the code changed after the check.
+ * NOT_CHECKED: no result, or the validator could not be reached. The
+ * findings are plain text and must be rendered as text.
+ */
+export type CodeValidationState = 'PASSED' | 'FINDINGS' | 'NOT_CHECKED' | 'STALE';
+
+export interface CodeValidationInfo {
+  state: CodeValidationState;
+  findings: string[];
+  checkedAt: string | null;
+}
+
 export interface PendingApprovalItem {
   recordId: string;
   recordType: string;
@@ -20,6 +34,8 @@ export interface PendingApprovalItem {
   createdBy: string;
   status: string;
   version?: number;
+  /** The code validator's result for an agent's code (CIT-833). Absent for tools and apps. */
+  codeValidation?: CodeValidationInfo | null;
 }
 
 export interface PendingApprovalConnection {
@@ -51,6 +67,11 @@ const LIST_PENDING_APPROVALS = `
         createdBy
         status
         version
+        codeValidation {
+          state
+          findings
+          checkedAt
+        }
       }
       nextToken
     }
