@@ -575,3 +575,9 @@ jobs:
       - name: Audit frontend dependencies (blocking, with justified allowlist)
         run: npx audit-ci --config .audit-ci.json
         working-directory: frontend
+
+      # The release-path smoke harness has its own lockfile and its own
+      # allowlist file (CIT-843). audit-ci reads the lockfile only, so no
+      # install step is needed.
+      - name: Audit release-path smoke harness dependencies (blocking, with justified allowlist)
+        run: npx --no-install audit-ci --config scripts/smoke/release-path/.audit-ci.json --directory scripts/smoke/release-path
