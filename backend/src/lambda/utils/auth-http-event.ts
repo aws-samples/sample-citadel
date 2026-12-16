@@ -12,13 +12,22 @@
  * Deliberately has NO Cognito AdminGetUser fallback (unlike
  * extractOrgFromEvent's AppSync counterpart): the HttpUserPoolAuthorizer
  * validates iss/aud/signature before the Lambda ever runs, so a request
- * reaching this handler always carries a fully-formed, current token — the
+ * reaching this handler always carries a fully-formed token — the
  * fallback exists there only for the AppSync token-refresh transition
  * window, which cannot occur on this path.
+ *
+ * A validated token is not a current one (CIT-841). The organisation and
+ * group claims live as long as the ID token (1 h), and a membership change
+ * revokes sessions only through the `revokedBefore` watermark on the user's
+ * membership row. Every handler that reads these claims therefore calls
+ * {@link assertLiveHttpAuthority} first, before any data read.
  */
 
 import type { APIGatewayProxyEventV2WithJWTAuthorizer } from "aws-lambda";
 import type { Viewer } from "../../utils/record-visibility-policy";
+import { assertLiveAuthority } from "../../utils/live-authz";
+
+export { LiveAuthorityError } from "../../utils/live-authz";
 
 type JwtClaims = Record<string, unknown>;
 
@@ -26,6 +35,32 @@ function readClaims(
   event: APIGatewayProxyEventV2WithJWTAuthorizer | null | undefined,
 ): JwtClaims {
   return event?.requestContext?.authorizer?.jwt?.claims ?? {};
+}
+
+/**
+ * Checks the caller's token against the live membership row (CIT-841), with
+ * the staged mode of the `/citadel/authz/live-membership/<env>` parameter,
+ * exactly as the AppSync resolvers do (utils/live-authz.ts): `permissive`
+ * reads nothing, `shadow` logs `live_authz_denied` and counts `LiveAuthzDenied`
+ * and lets the request proceed, `strict` throws `LiveAuthorityError`, which the
+ * handler answers with 403. A denial is an organisation claim that is no
+ * longer the row's `orgName`, a missing row, a token issued before
+ * `revokedBefore`, a failed read and a missing `sub` or `iat`.
+ *
+ * `checkLiveAuthority` reads the AppSync identity shape, so the HTTP API's
+ * verified claims (`sub`, `iat`, `custom:organization`; `iat` is a numeric
+ * string there) are handed over as `identity.claims`, and the route key
+ * stands in for the field name in the log and metric.
+ *
+ * Call it before any data read. One strongly consistent GetItem by `sub`.
+ */
+export async function assertLiveHttpAuthority(
+  event: APIGatewayProxyEventV2WithJWTAuthorizer,
+): Promise<void> {
+  await assertLiveAuthority({
+    identity: { claims: readClaims(event) },
+    info: { fieldName: event?.routeKey },
+  });
 }
 
 /**

@@ -114,6 +114,7 @@ export const LIVE_MEMBERSHIP_READ_HANDLERS: readonly string[] = [
   "registry-sync",
   "release-diff-resolver",
   "release-resolver",
+  "replay-package-handler",
   "seed-smoke-echo-tool/index",
   "task-runner-resolver",
   "tool-approval-resolver",

@@ -40,6 +40,10 @@ import {
   type SeriesBucket,
 } from "./utils/cost-aggregate";
 import {
+  assertLiveHttpAuthority,
+  LiveAuthorityError,
+} from "./utils/auth-http-event";
+import {
   badRequest,
   forbidden,
   json,
@@ -239,6 +243,7 @@ export const handler = async (
   event: APIGatewayProxyEventV2WithJWTAuthorizer,
 ): Promise<HttpResponse> => {
   try {
+    await assertLiveHttpAuthority(event);
     switch (event.routeKey) {
       case "GET /cost/summary":
         return await handleSummary(event);
@@ -248,6 +253,7 @@ export const handler = async (
         return notFound();
     }
   } catch (err: unknown) {
+    if (err instanceof LiveAuthorityError) return forbidden(err.message);
     console.error("cost-query-handler: unhandled error", {
       routeKey: event.routeKey,
       error: err instanceof Error ? err.message : String(err),

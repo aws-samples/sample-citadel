@@ -138,6 +138,8 @@ Upserts a budget. `{scope}` is `org` or `app:<appId>`. Body:
 
 Every non-admin read is a **base-table Query** with `KeyConditionExpression: PK = :org AND SK BETWEEN :fromIso AND :toIso`, where `:org` is derived **only** from the verified JWT claim `custom:organization` — never from a query parameter. A non-admin passing a different `?orgId=` is rejected with `403` before any DynamoDB call is made. Admins may pass `?orgId=` to read another org's data; an admin "all orgs" view would be a separate, explicitly documented Scan exception (not implemented — no route requests it).
 
+The claims live as long as the ID token (1 hour), so both cost Lambdas first check the token against the caller's live membership row (CIT-841, `assertLiveHttpAuthority`, staged by the `/citadel/authz/live-membership/<env>` mode; see [TENANCY.md](TENANCY.md#live-membership-check-in-the-shared-primitives-cit-801)). Under `strict` a token whose organisation is no longer the row's, or that was issued before the row's `revokedBefore`, answers `403` before any DynamoDB read or write on the ledger; under `shadow` it is logged and counted and the request is served.
+
 There is deliberately **no ModelIndex GSI**: `groupBy=model` and per-model series both require aggregating base-table rows in-Lambda, which is also why every org-scoped read hits the base table rather than the per-dimension GSIs (App/Agent/Project/Workflow) — those GSI partitions aren't org-keyed, so reading them for an org rollup would require an unsafe post-filter.
 
 ### Query/budgets IAM split — an honest limitation
