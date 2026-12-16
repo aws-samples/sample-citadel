@@ -41,6 +41,12 @@ import {
  */
 export interface ConnectorFormData {
   name: string;
+  /**
+   * What the integration does (CIT-846). Present on create when typed, and on
+   * edit only when it changed; an emptied one is the empty string, which
+   * removes the stored text.
+   */
+  description?: string;
   credentials: Record<string, string | string[]>;
   /**
    * Strings from the form fields. A capability broker integration also carries
@@ -48,6 +54,9 @@ export interface ConnectorFormData {
    */
   config: Record<string, unknown>;
 }
+
+/** The longest description the backend accepts (CIT-846). */
+export const MAX_DESCRIPTION_LENGTH = 500;
 
 /**
  * Props for DynamicConnectorForm component
@@ -90,6 +99,7 @@ export function DynamicConnectorForm({
 
   // Form state — hooks must be called unconditionally (rules-of-hooks)
   const [name, setName] = useState(initialValues?.name || '');
+  const [description, setDescription] = useState(initialValues?.description || '');
   const [credentials, setCredentials] = useState<Record<string, string>>({});
   const [config, setConfig] = useState<Record<string, string>>({});
   const [errors, setErrors] = useState<ValidationErrors>({});
@@ -105,6 +115,7 @@ export function DynamicConnectorForm({
     if (!connectorDef) return;
 
     setName(initialValues?.name || '');
+    setDescription(initialValues?.description || '');
 
     // Initialize credentials with masked values for sensitive fields in edit mode
     const initialCreds: Record<string, string> = {};
@@ -218,6 +229,10 @@ export function DynamicConnectorForm({
     // Validate name
     if (!name.trim()) {
       newErrors.name = 'Integration name is required';
+    }
+
+    if (description.trim().length > MAX_DESCRIPTION_LENGTH) {
+      newErrors.description = `Description must be at most ${MAX_DESCRIPTION_LENGTH} characters`;
     }
 
     // OAuth2 (MCP_SERVER) fields where any URL must be HTTPS.
@@ -404,8 +419,18 @@ export function DynamicConnectorForm({
               Object.entries(config).filter(([key]) => key !== 'brokerSettings'),
             );
 
+      // A description is sent when typed (create) or changed (edit), so an
+      // edit that leaves it alone does not write it again.
+      const trimmedDescription = description.trim();
+      const storedDescription = (initialValues?.description ?? '').trim();
+      const sendDescription =
+        mode === 'create'
+          ? trimmedDescription !== ''
+          : trimmedDescription !== storedDescription;
+
       await onSubmit({
         name: name.trim(),
+        ...(sendDescription ? { description: trimmedDescription } : {}),
         credentials: finalCredentials,
         config: finalConfig,
       });
@@ -607,6 +632,42 @@ export function DynamicConnectorForm({
         />
         {errors.name && (
           <p id="name-error" role="alert" className="text-xs text-destructive">{errors.name}</p>
+        )}
+      </div>
+
+      {/* Description (CIT-846) */}
+      <div className="flex flex-col gap-2">
+        <Label htmlFor="description" className="text-sm font-medium text-foreground">
+          Description
+        </Label>
+        <Textarea
+          id="description"
+          placeholder="What this integration is for"
+          value={description}
+          onChange={(e) => {
+            setDescription(e.target.value);
+            if (errors.description) {
+              setErrors((prev) => {
+                const newErrors = { ...prev };
+                delete newErrors.description;
+                return newErrors;
+              });
+            }
+          }}
+          className={`text-foreground placeholder:text-muted-foreground ${errors.description ? 'border-destructive' : ''}`}
+          style={{
+            backgroundColor: 'var(--card)',
+            border: errors.description ? '1px solid var(--destructive)' : '1px solid var(--border)'
+          }}
+          disabled={isSubmitting}
+          aria-invalid={!!errors.description}
+          aria-describedby={errors.description ? 'description-error' : 'description-help'}
+        />
+        <p id="description-help" className="text-xs text-muted-foreground">
+          Optional. Shown on the integration's card. At most {MAX_DESCRIPTION_LENGTH} characters.
+        </p>
+        {errors.description && (
+          <p id="description-error" role="alert" className="text-xs text-destructive">{errors.description}</p>
         )}
       </div>
 

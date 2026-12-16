@@ -158,6 +158,12 @@ export interface ConnectorDefinition {
   provider: string;
   category: string;
   isPopular?: boolean;
+  /**
+   * One sentence on what a capability broker integration of this connector
+   * does (CIT-846). The card shows it when the integration has no description
+   * of its own. Only AWS_LAMBDA has brokers.
+   */
+  brokerDescription?: string;
   formConfig: ConnectorFormConfig;
 }
 
@@ -460,6 +466,8 @@ export const CONNECTOR_REGISTRY: Record<IntegrationType, ConnectorDefinition> = 
     type: 'AWS_LAMBDA',
     name: 'AWS Lambda',
     description: 'Execute custom business logic via Lambda functions as MCP tools',
+    brokerDescription:
+      'Capability broker: lets agents of this organisation use one controlled capability (mail, HTTP, MCP or document reading) through a signed call. It has no Connect step.',
     icon: Zap,
     authMethod: 'IAM_ROLE',
     provider: 'Amazon Web Services',

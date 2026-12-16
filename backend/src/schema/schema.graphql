@@ -1321,6 +1321,9 @@ type Integration {
   integrationId: ID!
   integrationType: IntegrationType!
   name: String!
+  # What this integration does, in the owner's words (CIT-846). Optional, at
+  # most 500 characters.
+  description: String
   status: IntegrationStatus!
   orgId: String!
   createdBy: String!
@@ -1576,6 +1579,7 @@ input AgentChatterInput {
 input CreateIntegrationInput {
   integrationType: IntegrationType!
   name: String!
+  description: String
   orgId: String!
   config: AWSJSON!
   credentials: AWSJSON!
@@ -1599,6 +1603,8 @@ input IntegrationCredentialsInput {
 input UpdateIntegrationInput {
   integrationId: ID!
   name: String
+  # An empty string removes the stored description.
+  description: String
   config: AWSJSON
   credentials: AWSJSON
   status: IntegrationStatus

@@ -139,6 +139,54 @@ function namesCapabilityBroker(config: unknown): boolean {
 const BROKER_ONLY_MESSAGE =
   "A capability broker integration must name a capability broker of this platform; create a new integration for another function";
 
+/** The longest description an integration may carry (CIT-846). */
+export const MAX_DESCRIPTION_LENGTH = 500;
+
+/**
+ * An integration's description as it is stored: trimmed text, or `undefined`
+ * when the caller sent none (or only blanks). Anything but a string, or text
+ * over {@link MAX_DESCRIPTION_LENGTH} characters, throws, so a request is
+ * refused before its first write.
+ */
+function normalizeDescription(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") {
+    throw new Error("Invalid description: it must be text");
+  }
+  const text = value.trim();
+  if (text.length > MAX_DESCRIPTION_LENGTH) {
+    throw new Error(
+      `Invalid description: at most ${MAX_DESCRIPTION_LENGTH} characters`,
+    );
+  }
+  return text;
+}
+
+/**
+ * The configuration of a broker row after an update, checked as a create is
+ * (CIT-846). The request's config must be an object; the stored keys merged
+ * with it must still name the broker. Throws before any write.
+ */
+function assertBrokerUpdateConfig(stored: unknown, incoming: unknown): void {
+  if (
+    incoming === null ||
+    typeof incoming !== "object" ||
+    Array.isArray(incoming)
+  ) {
+    throw new Error(
+      "Invalid configuration: the configuration must be a JSON object",
+    );
+  }
+  const merged = {
+    ...(stored && typeof stored === "object" ? stored : {}),
+    ...(incoming as Record<string, unknown>),
+  };
+  const validation = validateBrokerConfiguration(merged);
+  if (!validation.valid) {
+    throw new Error(`Invalid configuration: ${validation.errors.join(", ")}`);
+  }
+}
+
 /**
  * Connector types that need a synchronously-provisioned AgentCore Identity
  * credential provider at create time, so the unified
@@ -311,6 +359,8 @@ interface CreateIntegrationInput {
   orgId: string;
   credentials: IntegrationCredentialsInput;
   config: Record<string, unknown>;
+  /** What the integration does, in the owner's words (CIT-846). */
+  description?: string | null;
   /** User-supplied resource tags (CIT-042), AWSJSON. */
   tags?: unknown;
 }
@@ -319,6 +369,8 @@ interface CreateIntegrationInput {
 interface UpdateIntegrationInput {
   integrationId: string;
   name?: string;
+  /** A new description; an empty string removes the stored one (CIT-846). */
+  description?: string | null;
   status?: string;
   credentials?: IntegrationCredentialsInput;
   config?: Record<string, unknown>;
@@ -647,6 +699,8 @@ async function createIntegration(
     input.orgId,
   );
 
+  const description = normalizeDescription(input.description);
+
   const integrationId = uuidv4();
   const timestamp = new Date().toISOString();
 
@@ -820,6 +874,7 @@ async function createIntegration(
       integrationId,
       integrationType: input.integrationType,
       name: input.name,
+      ...(description ? { description } : {}),
       status: "CONFIGURED" as IntegrationStatus,
       orgId: input.orgId,
       createdBy,
@@ -1589,14 +1644,15 @@ async function updateIntegration(
   // on a broker: pointing it at any other function is refused before a write.
   const brokerRow = isBrokerIntegrationRow(integration, brokerContext());
   const credentialsIn = brokerRow ? undefined : input.credentials;
-  if (
-    brokerRow &&
-    input.config &&
-    "lambdaArn" in input.config &&
-    !namesCapabilityBroker(input.config)
-  ) {
-    throw new Error(BROKER_ONLY_MESSAGE);
+  if (brokerRow && input.config !== undefined && input.config !== null) {
+    // The same check a create runs, on what the row will hold (CIT-846).
+    assertBrokerUpdateConfig(integration.config, input.config);
+    if ("lambdaArn" in input.config && !namesCapabilityBroker(input.config)) {
+      throw new Error(BROKER_ONLY_MESSAGE);
+    }
   }
+  // Refused with the other checks, before the first write (CIT-846).
+  const newDescription = normalizeDescription(input.description);
 
   // Endpoint-change gate. The stored secret is sent to whatever host the
   // integration points at, so re-pointing it needs fresh credentials in the
@@ -1735,6 +1791,11 @@ async function updateIntegration(
     }
 
     if (input.name) integration.name = input.name;
+
+    if (newDescription !== undefined) {
+      if (newDescription) integration.description = newDescription;
+      else delete integration.description;
+    }
 
     if (input.status) {
       validateTransition(

@@ -12,6 +12,8 @@ const client = generateClient({ headers: withIdTokenHeader });
 export interface Integration {
   integrationId: string;
   name: string;
+  /** What the integration does, in the owner's words; absent when never set. */
+  description?: string;
   integrationType: string;
   orgId: string;
   status: string;
@@ -39,6 +41,7 @@ export const listIntegrationsQuery = `
     listIntegrations(orgId: $orgId, status: $status) {
       integrationId
       name
+      description
       integrationType
       orgId
       status
@@ -55,6 +58,7 @@ export const createIntegrationMutation = `
     createIntegration(input: $input) {
       integrationId
       name
+      description
       integrationType
       orgId
       status
@@ -72,6 +76,7 @@ export const updateIntegrationMutation = `
     updateIntegration(input: $input) {
       integrationId
       name
+      description
       status
       config
       updatedAt
