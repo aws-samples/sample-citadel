@@ -188,6 +188,25 @@ type Query {
     @aws_cognito_user_pools(cognito_groups: ["admin", "architect"])
 }
 
+# What the code validator said about an agent's code (CIT-833). The result is
+# bound to the SHA-256 of the code it checked: STALE means the record's code
+# changed after the check. NOT_CHECKED covers a record with no result and a
+# validator that could not be reached. FINDINGS carries plain-text messages;
+# a client must render them as text. The result is advice: it never blocks
+# an approval.
+enum CodeValidationState {
+  PASSED
+  FINDINGS
+  NOT_CHECKED
+  STALE
+}
+
+type CodeValidation {
+  state: CodeValidationState!
+  findings: [String!]!
+  checkedAt: AWSDateTime
+}
+
 type PendingApproval {
   recordId: ID!
   recordType: String!
@@ -198,6 +217,8 @@ type PendingApproval {
   createdBy: String
   status: String!
   version: Int
+  # Agent records only (CIT-833).
+  codeValidation: CodeValidation
 }
 
 type PendingApprovalConnection {

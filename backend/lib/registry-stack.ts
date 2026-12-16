@@ -819,7 +819,13 @@ export class RegistryStack extends cdk.Stack {
           // metric dimension in utils/emf.ts.
           ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
           ENVIRONMENT: props.environment,
+          // CIT-833 (decision B): the code validator function, owned by
+          // ArbiterStack and named by its deterministic name. updateAgentCode
+          // calls it and records the findings; an unreachable function reads
+          // as "not checked" and never blocks the save.
+          CODE_VALIDATOR_FUNCTION: `citadel-code-validator-${props.environment}`,
         },
+        // The save waits up to 10 s for the validator (code-validator-client).
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "AgentCodeResolverFunctionLogs", {
           retention: logs.RetentionDays.ONE_WEEK,
@@ -855,6 +861,19 @@ export class RegistryStack extends cdk.Stack {
           "agent-registry:UpdateRegistryRecord",
         ],
         resources: [registryArn, `${registryArn}/*`],
+      }),
+    );
+
+    // CIT-833: invoke the code validator function, on exactly its ARN (built
+    // from its deterministic name, no wildcard and no `:*` qualifier). It is
+    // the only function this resolver may invoke.
+    agentCodeResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["lambda:InvokeFunction"],
+        resources: [
+          `arn:aws:lambda:${this.region}:${this.account}:function:citadel-code-validator-${props.environment}`,
+        ],
       }),
     );
 

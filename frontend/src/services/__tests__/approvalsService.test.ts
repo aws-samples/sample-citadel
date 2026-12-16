@@ -56,6 +56,15 @@ describe('approvalsService', () => {
       expect(result).toEqual(fakeConnection);
     });
 
+    it('asks for the code validator result of each record (CIT-833)', async () => {
+      mockQuery.mockResolvedValue({ listPendingApprovals: { items: [], nextToken: null } });
+
+      await approvalsService.listPendingApprovals();
+
+      const [queryDoc] = mockQuery.mock.calls[0];
+      expect(queryDoc).toMatch(/codeValidation\s*\{\s*state\s+findings\s+checkedAt\s*\}/);
+    });
+
     it('defaults limit and nextToken to undefined', async () => {
       mockQuery.mockResolvedValue({ listPendingApprovals: { items: [], nextToken: null } });
 

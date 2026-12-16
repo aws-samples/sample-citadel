@@ -35,6 +35,11 @@ import {
 } from "../utils/invocation-redact";
 import { isSystemOrg } from "../utils/org-constants";
 import { overlayRequiredPermissions } from "../utils/agent-declared-integrations";
+import {
+  describeCodeValidation,
+  type CodeValidationView,
+  type StoredCodeValidation,
+} from "../utils/code-validation-findings";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -452,6 +457,13 @@ export interface AgentCustomMetadata {
    */
   codeKey?: string;
   codeSha256?: string;
+  /**
+   * The code validator's result for the code whose digest it names
+   * (CIT-833). Written by updateAgentCode in the same metadata write as
+   * `codeSha256`; read only through `describeCodeValidation`, which treats a
+   * result whose digest differs from `codeSha256` as stale.
+   */
+  codeValidation?: StoredCodeValidation;
   /** Present only on imported agents (US-IMP-001). Absent ⇒ AGENTCORE_RUNTIME. */
   invocation?: AgentInvocationBlock;
   /** Present only on imported agents (US-IMP-001). */
@@ -720,6 +732,11 @@ export interface PendingApproval {
   createdBy: string | undefined;
   status: string;
   version: number | undefined;
+  /**
+   * What the code validator said about the agent's code (CIT-833). Present
+   * for agent records, absent for tools and apps.
+   */
+  codeValidation?: CodeValidationView;
 }
 
 export interface ListPendingApprovalsOptions {
@@ -1774,6 +1791,9 @@ export class RegistryService {
               recordType !== "tool"
                 ? (meta.manifest?.version ?? undefined)
                 : undefined,
+            ...(recordType === "agent"
+              ? { codeValidation: describeCodeValidation(meta) }
+              : {}),
           };
         } catch (err) {
           console.warn("listPendingApprovals: detail GET failed, skipping", {

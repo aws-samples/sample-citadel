@@ -12,6 +12,7 @@ import { Badge } from './ui/badge';
 import { Textarea } from './ui/textarea';
 import { Label } from './ui/label';
 import { Progress } from './ui/progress';
+import { CodeValidationNotice } from './CodeValidationNotice';
 import { ScrollArea } from './ui/scroll-area';
 import type { PendingApprovalItem, ApprovalDecision } from '../services/approvalsService';
 import type { BulkItemResult } from '../hooks/useBulkApproval';
@@ -83,14 +84,17 @@ export const BulkApprovalDialog: React.FC<BulkApprovalDialogProps> = ({
             <ScrollArea className="max-h-[300px] overflow-y-auto">
               <ul className="flex flex-col gap-2" data-testid="record-list">
                 {records.map((record) => (
-                  <li key={record.recordId} className="flex items-center gap-2 text-sm">
-                    <span>{record.displayName || record.name}</span>
-                    <Badge variant={record.recordType === 'agent' ? 'default' : 'secondary'}>
-                      {record.recordType}
-                    </Badge>
-                    {record.version !== undefined && (
-                      <span className="text-muted-foreground text-xs">v{record.version}</span>
-                    )}
+                  <li key={record.recordId} className="flex flex-col gap-1 text-sm">
+                    <div className="flex items-center gap-2">
+                      <span>{record.displayName || record.name}</span>
+                      <Badge variant={record.recordType === 'agent' ? 'default' : 'secondary'}>
+                        {record.recordType}
+                      </Badge>
+                      {record.version !== undefined && (
+                        <span className="text-muted-foreground text-xs">v{record.version}</span>
+                      )}
+                    </div>
+                    <CodeValidationNotice validation={record.codeValidation} />
                   </li>
                 ))}
               </ul>

@@ -1942,6 +1942,42 @@ export class ArbiterStack extends cdk.Stack {
       agentRunnerLambda.functionName,
     );
 
+    // ------------------------------------------------------------------
+    // Code validator function (CIT-833, owner decision B of 2026-12-16)
+    // ------------------------------------------------------------------
+    // A Code-tab save (agent-code-resolver, RegistryStack) calls this function
+    // with the agent's code and records what the validator says on the agent
+    // record, bound to the code's SHA-256; the approval page shows it. The
+    // function runs arbiter/fabricator/code_validation.py and nothing else: it
+    // reads nothing, writes nothing and has no trigger. It has no environment
+    // variable that names a table, bucket, key or credential (only the two
+    // Powertools logging settings). Its execution role is the construct's
+    // default (CloudWatch Logs through AWSLambdaBasicExecutionRole and, from
+    // the tracing aspect, X-Ray).
+    // Do not add a grant here: arbiter-stack-code-validator.test.ts fails on
+    // any other permission.
+    //
+    // The name is deterministic so RegistryStack can name it without a
+    // cross-stack reference. A caller that cannot reach it records "not
+    // checked"; the result is advice and never blocks a save or an approval.
+    // The code asset is the fabricator directory, the validator's own home.
+    makePythonFunction(this, "CodeValidator", {
+      functionName: `citadel-code-validator-${props.environment}`,
+      runtime: PYTHON_RUNTIME,
+      architecture: LAMBDA_ARCHITECTURE,
+      entry: path.join(ARBITER_ROOT, "fabricator"),
+      index: "code_validator_handler.py",
+      handler: "lambda_handler",
+      layers: [catalogLayer],
+      bundling: pythonBundlingOverrides({
+        assetHashType: cdk.AssetHashType.SOURCE,
+        commandHooks: stripLayerPackagesHook,
+        assetExcludes: [...PYTHON_ASSET_EXCLUDES],
+      }),
+      timeout: cdk.Duration.seconds(30),
+      memorySize: 512,
+    });
+
     workerAgentWrapperLambda.addEventSource(
       new SqsEventSource(workerAgentQueue, {
         batchSize: 1, // Process one message at a time
