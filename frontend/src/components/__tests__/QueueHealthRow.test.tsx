@@ -331,3 +331,35 @@ describe('summariseAttentionAlarms', () => {
     expect(summariseAttentionAlarms(four)).toBe('4 queues need attention: A DLQ, B DLQ, C DLQ, +1 more');
   });
 });
+
+describe('QueueHealthRow with a result passed in (CIT-849)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    useOrganizationMock.mockReturnValue({ isAdmin: true });
+    usePlatformAlarmsMock.mockReturnValue({ status: 'loading', alarms: [], refresh });
+  });
+
+  test('renders the passed alarms and starts no poll of its own', () => {
+    render(<QueueHealthRow result={{ status: 'alarm', alarms: [registryDlq], refresh }} />);
+
+    expect(screen.getByTestId('queue-health-summary')).toHaveTextContent('1 queue needs attention');
+    expect(usePlatformAlarmsMock).toHaveBeenCalledWith({ enabled: false });
+    expect(usePlatformAlarmsMock).not.toHaveBeenCalledWith({ enabled: true });
+  });
+
+  test('Retry calls the refresh of the passed result', () => {
+    const passedRefresh = jest.fn();
+    render(<QueueHealthRow result={{ status: 'unauthorised', alarms: [], refresh: passedRefresh }} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry loading queue health' }));
+
+    expect(passedRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  test('still renders nothing for a non-admin even when a result is passed', () => {
+    useOrganizationMock.mockReturnValue({ isAdmin: false });
+    render(<QueueHealthRow result={{ status: 'alarm', alarms: [registryDlq], refresh }} />);
+
+    expect(screen.queryByTestId('queue-health-row')).toBeNull();
+  });
+});

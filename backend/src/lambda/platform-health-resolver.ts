@@ -35,6 +35,9 @@ import {
   type MetricAlarm,
 } from "@aws-sdk/client-cloudwatch";
 import { isAdminFromEvent } from "../utils/auth-event";
+// Pure data (no CDK import): the one place that says which subsystem an SLO
+// alarm belongs to. esbuild bundles it into this function.
+import { SLO_SUBSYSTEMS } from "../../lib/slo-subsystems";
 
 const cloudWatch = new CloudWatchClient({});
 
@@ -46,6 +49,13 @@ export interface PlatformAlarm {
   reason: string | null;
   stateUpdatedAt: string | null;
   category: "dlq" | "slo";
+  /**
+   * The SLO subsystem the telemetry stack puts the alarm in (`workflow`,
+   * `api`, `cost`, `governance`; lib/slo-subsystems.ts), or null for an alarm
+   * that no subsystem lists (the per-queue DLQ alarms of other stacks). The
+   * dashboard's System Health card groups by it.
+   */
+  subsystem: string | null;
   queueName: string | null;
   queueDepth: number | null;
   redriveHint: string | null;
@@ -63,6 +73,9 @@ export class PermissionError extends Error {
     this.name = "PermissionError";
   }
 }
+
+/** Ceiling on DescribeAlarms pages (1,000 alarms), so a bad token cannot loop. */
+const MAX_PAGES = 20;
 
 const EMPTY_RESULT: PlatformAlarmsResult = { configured: false, alarms: [] };
 
@@ -102,6 +115,23 @@ function categoryForAlarm(alarmName: string): "dlq" | "slo" {
   return alarmName.includes("dlq") ? "dlq" : "slo";
 }
 
+/** Alarm name (with its `-<environment>` suffix) -> subsystem id. */
+function subsystemForAlarm(alarmName: string): string | null {
+  const environment = process.env.ENVIRONMENT;
+  // Without the environment no suffix can be matched exactly; say nothing
+  // rather than guess from a prefix (`citadel-dlq-not-empty-shared-x` starts
+  // like the member `citadel-dlq-not-empty`).
+  if (!environment) return null;
+  for (const subsystem of SLO_SUBSYSTEMS) {
+    if (
+      subsystem.alarms.some((name) => `${name}-${environment}` === alarmName)
+    ) {
+      return subsystem.id;
+    }
+  }
+  return null;
+}
+
 function mapAlarm(alarm: MetricAlarm): PlatformAlarm {
   const alarmName = alarm.AlarmName ?? "";
   const state = (alarm.StateValue ?? "INSUFFICIENT_DATA") as AlarmStateValue;
@@ -118,6 +148,7 @@ function mapAlarm(alarm: MetricAlarm): PlatformAlarm {
       ? new Date(alarm.StateUpdatedTimestamp).toISOString()
       : null,
     category,
+    subsystem: subsystemForAlarm(alarmName),
     queueName,
     queueDepth,
     redriveHint: category === "dlq" && state === "ALARM" ? REDRIVE_HINT : null,
@@ -137,11 +168,25 @@ export async function handler(
   }
 
   try {
-    const response = await cloudWatch.send(
-      new DescribeAlarmsCommand({ AlarmNamePrefix: prefix }),
-    );
-    const alarms = (response.MetricAlarms ?? []).map(mapAlarm);
-    return { configured: true, alarms };
+    // DescribeAlarms returns 50 records a page. The card says "all clear"
+    // from this list, so it is read to the end; a list cut short is reported
+    // as not configured, never as a shorter list.
+    const metricAlarms: MetricAlarm[] = [];
+    let nextToken: string | undefined;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const response = await cloudWatch.send(
+        new DescribeAlarmsCommand({
+          AlarmNamePrefix: prefix,
+          ...(nextToken ? { NextToken: nextToken } : {}),
+        }),
+      );
+      metricAlarms.push(...(response.MetricAlarms ?? []));
+      nextToken = response.NextToken;
+      if (!nextToken) {
+        return { configured: true, alarms: metricAlarms.map(mapAlarm) };
+      }
+    }
+    return EMPTY_RESULT;
   } catch {
     // DescribeAlarms denied/unavailable — a platform configuration state,
     // not an authorization state. Fail closed to "not configured" rather

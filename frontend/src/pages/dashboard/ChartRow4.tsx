@@ -4,17 +4,24 @@
  */
 import React from 'react';
 import {
-  Activity, Cpu, Workflow, Plug, Zap, Clock, CheckCircle,
+  Workflow, Plug, Zap, Clock,
   Plus, Users, BarChart3,
 } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../../components/ui/card';
 import { Skeleton } from '../../components/ui/skeleton';
 import { Button } from '../../components/ui/button';
-import { QueueHealthRow } from '../../components/QueueHealthRow';
+import { SystemHealthRows } from '../../components/SystemHealthRows';
+import type { DashboardSources, HealthItem } from '../../utils/systemHealth';
 
 interface ChartRow4Props {
-  counts: any;
-  dataStores: any[];
+  agents: readonly HealthItem[];
+  workflows: readonly HealthItem[];
+  integrations: readonly HealthItem[];
+  dataStores: readonly HealthItem[];
+  /** Whether the latest call for each list succeeded (useDashboardData). */
+  sources: DashboardSources;
+  /** Reloads the lists. */
+  onRetry: () => void;
 }
 
 const ENTITY_COLORS: Record<string, string> = {
@@ -34,31 +41,13 @@ function relativeTime(ts: string): string {
   return `${days} day${days > 1 ? 's' : ''} ago`;
 }
 
-function healthPct(connected: number, total: number) {
-  return total > 0 ? Math.round((connected / total) * 100) : 0;
-}
-
-function badgeLabel(score: number) {
-  if (score >= 90) return 'Excellent';
-  if (score >= 70) return 'Good';
-  if (score >= 50) return 'Degraded';
-  return 'Critical';
-}
-
-export default function ChartRow4({ counts, dataStores: _dataStores }: ChartRow4Props) {
+export default function ChartRow4({ agents, workflows, integrations, dataStores, sources, onRetry }: ChartRow4Props) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- dead endpoint stub
   const activity: any[] = [];
   const activityLoading = false;
 
   // getRecentActivity was removed (no resolver was ever wired).
   // Activity feed is empty until a real endpoint is built.
-
-  const agentsHealth = healthPct(counts.deployedAgents, counts.deployedAgents + (counts.totalWorkflows > 0 ? 1 : 0) || 1);
-  const workflowsHealth = counts.totalWorkflows > 0 ? 100 : 0;
-  const integrationsHealth = healthPct(counts.connectedIntegrations, counts.connectedIntegrations + 1);
-  const infraHealth = healthPct(counts.connectedDataStores, counts.totalDataStores);
-  const overall = Math.round(agentsHealth * 0.3 + workflowsHealth * 0.25 + integrationsHealth * 0.25 + infraHealth * 0.2);
-  const securityOk = integrationsHealth >= 95;
 
   return (
     <div data-testid="chart-row-4">
@@ -72,25 +61,14 @@ export default function ChartRow4({ counts, dataStores: _dataStores }: ChartRow4
             <CardDescription>Real-time status of your AI factory components</CardDescription>
           </CardHeader>
           <CardContent>
-            <div className="flex flex-col gap-4">
-              <HealthBar label="Overall Health" value={overall} badge={badgeLabel(overall)} />
-              <HealthBarWithIcon icon={<Cpu className="size-4 text-muted-foreground" />} label="Agents" value={agentsHealth} />
-              <HealthBarWithIcon icon={<Workflow className="size-4 text-chart-4" />} label="Workflows" value={workflowsHealth} />
-              <HealthBarWithIcon icon={<Plug className="size-4 text-destructive" />} label="Integrations" value={integrationsHealth} />
-              <HealthBarWithIcon icon={<Activity className="size-4 text-chart-2" />} label="Infrastructure" value={infraHealth} />
-              <QueueHealthRow />
-              <div className="pt-4 border-t border-border">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <CheckCircle className="size-4 text-chart-1" />
-                    <span className="text-foreground text-sm font-medium">Security Status</span>
-                  </div>
-                  <span className={`px-3 py-1 text-xs rounded-md font-medium ${securityOk ? 'bg-chart-1 text-surface-0' : 'bg-chart-3 text-surface-0'}`}>
-                    {securityOk ? 'All Clear' : 'Warning'}
-                  </span>
-                </div>
-              </div>
-            </div>
+            <SystemHealthRows
+              agents={agents}
+              workflows={workflows}
+              integrations={integrations}
+              dataStores={dataStores}
+              sources={sources}
+              onRetry={onRetry}
+            />
           </CardContent>
         </Card>
 
@@ -145,37 +123,6 @@ export default function ChartRow4({ counts, dataStores: _dataStores }: ChartRow4
           </div>
         </CardContent>
       </Card>
-    </div>
-  );
-}
-
-function HealthBar({ label, value, badge }: { label: string; value: number; badge?: string }) {
-  return (
-    <div>
-      <div className="flex items-center justify-between mb-2">
-        <span className="text-foreground text-sm font-medium">{label}</span>
-        <div className="flex items-center gap-2">
-          <span className="text-foreground text-sm font-bold">{value}%</span>
-          {badge && <span className="px-2 py-0.5 bg-chart-1 text-surface-0 text-xs rounded-full font-medium">{badge}</span>}
-        </div>
-      </div>
-      <div className="w-full rounded-full bg-border-border h-2">
-        <div className="rounded-full bg-primary h-2" style={{ width: `${value}%` }} />
-      </div>
-    </div>
-  );
-}
-
-function HealthBarWithIcon({ icon, label, value }: { icon: React.ReactNode; label: string; value: number }) {
-  return (
-    <div>
-      <div className="flex items-center justify-between mb-2">
-        <div className="flex items-center gap-2">{icon}<span className="text-foreground text-sm">{label}</span></div>
-        <span className="text-foreground text-sm">{value}%</span>
-      </div>
-      <div className="w-full rounded-full bg-border-border h-2">
-        <div className="rounded-full bg-primary h-2" style={{ width: `${value}%` }} />
-      </div>
     </div>
   );
 }

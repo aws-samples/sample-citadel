@@ -427,6 +427,33 @@ The last column is the 14 day dev observation from
 | | `citadel-platform-admin-cross-org-write` | Platform-admin writes on another organisation's data | ≥ 1 in 5 minutes | not observed (alarm added after the observation window) |
 | | `citadel-separation-of-duties-would-block` | Approvals by the requester that strict would refuse, while the rule is in shadow | ≥ 1 in 15 minutes | not observed (alarm added after the observation window) |
 
+## The dashboard's System Health card (CIT-849)
+
+The card on the Dashboard page shows what the platform reports, row by row. No
+row renders a constant, a weight or a computed percentage. A row shows a figure
+read from the data the caller was served, or one of these states: a skeleton
+while it loads, `Unavailable` with Retry when the call failed (the card never
+falls back to the last good value), an empty text when the list is empty, or
+`Not available` when this caller has no source for the row.
+
+| Row | Reads | Who sees a figure |
+|---|---|---|
+| Agents | agents in the `active` state, of the agents listed (`listAgentConfigs`) | every user, for the agents the list serves them |
+| Workflows | workflows in the `PUBLISHED` status, of the workflows listed (`listWorkflows`) | every user, for their organisation |
+| Integrations | integrations in the `CONNECTED` status, of those listed (`listIntegrations`), and those in `CONNECTION_FAILED` | every user, for their organisation |
+| Infrastructure | data stores in the `CONNECTED` status, of those listed (`listDataStores`), and those in `ERROR` | every user, for their organisation |
+| Queues | the dead-letter queue alarms (`getPlatformAlarms`); only alarms that are not OK are named | administrators; the row is hidden from everyone else |
+| Overall Health | every alarm `getPlatformAlarms` returns: how many are in OK, and `Healthy`, `Not reporting` (an alarm with no data) or `Alarm` | administrators; others see `Not available` |
+| Security Status | the alarms of the `governance` subsystem (see the table above): `All Clear`, `Not reporting` or `Warning` | administrators; others see `Not available` |
+
+`getPlatformAlarms` is admin only (group `admin`) and read-only. It returns each
+alarm's `subsystem` (the id from `backend/lib/slo-subsystems.ts`, or null for an
+alarm no subsystem lists, such as the per-queue DLQ alarms) and reads
+`DescribeAlarms` to the last page, so a long alarm list is not cut at 50. If a
+page fails, the answer is `configured: false`, which the card shows as
+`Not available`, never a shorter list. The platform check function is invoked
+with IAM only and has no API the console can call, so the card does not read it.
+
 ## Tuning path (binding procedure, not a one-time calibration)
 
 1. Run for **2 weeks** against real (or representative staging) traffic.

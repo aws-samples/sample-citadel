@@ -65,7 +65,7 @@ function MetricCard({ label, value, loading, error: _error, icon, borderClass, i
 }
 
 export function Dashboard() {
-  const { projects, agents, dataStores, counts, loading, error } = useDashboardData();
+  const { projects, agents, workflows, integrations, dataStores, counts, sources, loading, error, refresh } = useDashboardData();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- dead endpoint stub
   const weeklyData: any[] = [];
   const metricsLoading = false;
@@ -170,7 +170,14 @@ export function Dashboard() {
 
         <ErrorBoundary>
           <LazyLoadSection fallback={<ChartRow4Skeleton />}>
-            <ChartRow4 counts={counts} dataStores={dataStores} />
+            <ChartRow4
+              agents={agents}
+              workflows={workflows}
+              integrations={integrations}
+              dataStores={dataStores}
+              sources={sources}
+              onRetry={refresh}
+            />
           </LazyLoadSection>
         </ErrorBoundary>
 

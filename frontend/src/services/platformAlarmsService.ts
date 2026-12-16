@@ -18,6 +18,8 @@ export interface PlatformAlarm {
   reason?: string | null;
   stateUpdatedAt?: string | null;
   category?: string | null;
+  /** SLO subsystem (workflow, api, cost, governance); null when none lists the alarm. */
+  subsystem?: string | null;
   queueName?: string | null;
   queueDepth?: number | null;
   redriveHint?: string | null;
@@ -38,6 +40,7 @@ const GET_PLATFORM_ALARMS = `
         reason
         stateUpdatedAt
         category
+        subsystem
         queueName
         queueDepth
         redriveHint

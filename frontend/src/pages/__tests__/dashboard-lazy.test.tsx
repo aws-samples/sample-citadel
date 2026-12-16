@@ -73,11 +73,12 @@ jest.mock('../../components/ui/banner', () => ({
   Banner: () => <div data-testid="banner" />,
 }));
 
-// ── Mock QueueHealthRow: requires OrganizationProvider context not present
-// in this test's render tree, and is unrelated to the lazy-loading behavior
-// under test here. ─────────────────────────────────────────────────────────
-jest.mock('../../components/QueueHealthRow', () => ({
-  QueueHealthRow: () => <div data-testid="queue-health-row" />,
+// ── Mock SystemHealthRows (the System Health card's rows): it needs the
+// OrganizationProvider context, which is not in this test's render tree, and
+// it is unrelated to the lazy-loading behavior under test here. Its own
+// behavior is covered by components/__tests__/SystemHealthRows.test.tsx. ───
+jest.mock('../../components/SystemHealthRows', () => ({
+  SystemHealthRows: () => <div data-testid="system-health-rows" />,
 }));
 
 // ── Mock useDashboardData so loading=false and counts populate metric cards ──
@@ -140,6 +141,7 @@ beforeEach(() => {
       totalDataStores: 0,
       deltas: { activeRequests: 0, deployedAgents: 0, workflows: 0, integrations: 0 },
     },
+    sources: { agents: 'ok', workflows: 'ok', integrations: 'ok', dataStores: 'ok' },
     loading: false,
     error: null,
     refresh: jest.fn(),
