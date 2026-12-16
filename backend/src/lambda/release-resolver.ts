@@ -49,21 +49,16 @@
  * here.
  *
  * ExecutionSpecification does NOT carry an orgId field directly anywhere
- * in this codebase (see ../types.ts — it only has projectId, and Project
- * itself has no orgId field either). That does NOT make the exec spec's
- * org boundary inexpressible: an indirect path exists via
- * Project.owner -> lookupOwnerOrganization (../utils/org-membership.ts,
- * a GetItem on the authoritative UserOrgMembership table, decision
- * 00d40a31 — never the Cognito attribute), the
- * exact derivation already used in production by
- * intake-orchestration-resolver.ts's resolveOrgId() (project-owner
- * fallback for org-less project rows). This module uses that same
- * precedented path to resolve the exec spec's org and reject a
- * cross-org exec spec. Consistent with this codebase's fail-closed gate
- * doctrine, if the project cannot be found, or the owner's org cannot be
- * resolved (no USER_POOL_ID, Cognito lookup failure, or no
- * custom:organization attribute), the cut is REFUSED — never
- * warn-and-proceed.
+ * in this codebase (see ../types.ts — it only has projectId). Its org is
+ * the stored `organization` of its Project (the value project-resolver.ts
+ * compares with the caller's org). Only a legacy project row with no
+ * `organization` falls back to Project.owner -> lookupOwnerOrganization
+ * (../utils/org-membership.ts, a GetItem on the authoritative
+ * UserOrgMembership table, decision 00d40a31 — never the Cognito
+ * attribute), the derivation used by intake-orchestration-resolver.ts's
+ * resolveOrgId(). Consistent with this codebase's fail-closed gate
+ * doctrine, if the project cannot be found, or its org cannot be
+ * resolved, the cut is REFUSED — never warn-and-proceed.
  *
  * The release's own orgId field is DERIVED from callerOrgId, not trusted
  * from caller-supplied input — input.orgId is a forgeable label and is
@@ -235,26 +230,31 @@ async function getEvalSuite(suiteId: string): Promise<EvalSuite | null> {
   return (res.Item as EvalSuite | undefined) ?? null;
 }
 
+/** The shared Project type carries no `organization`; project-resolver.ts
+ * writes it at createProject, and legacy rows have none. */
+type ProjectWithOrg = Project & { organization?: string };
+
 async function getProjectForOrgCheck(
   projectId: string,
-): Promise<Project | null> {
+): Promise<ProjectWithOrg | null> {
   const res = await docClient.send(
     new GetCommand({ TableName: projectsTable(), Key: { id: projectId } }),
   );
-  return (res.Item as Project | undefined) ?? null;
+  return (res.Item as ProjectWithOrg | undefined) ?? null;
 }
 
 /**
- * Resolves the org an ExecutionSpecification was created under via the
- * precedented indirect path: projectId -> Project.owner ->
- * lookupOwnerOrganization(owner) — the exact derivation used in production
- * by intake-orchestration-resolver.ts's resolveOrgId() (project-owner
- * fallback for org-less project rows). ExecutionSpecification has no
- * orgId field of its own, and Project itself has no orgId field either
- * (only `owner`), so this is the only available signal.
+ * Resolves the org an ExecutionSpecification was created under: the stored
+ * `organization` of its Project (written at createProject, the value
+ * project-resolver.ts compares with the caller's org for access). The
+ * ExecutionSpecification has no org field of its own. Only a legacy project
+ * row with no `organization` falls back to the indirect path
+ * Project.owner -> lookupOwnerOrganization(owner) — the derivation used by
+ * intake-orchestration-resolver.ts's resolveOrgId() — so a project that
+ * stayed in its organisation is never re-judged by where its owner is today.
  *
  * Returns null (never throws) when the org cannot be determined — e.g.
- * the project row doesn't exist, the project has no owner, or
+ * the project row doesn't exist, or it has no organization and no owner, or
  * lookupOwnerOrganization can't resolve the owner's org (membership table
  * unconfigured, DynamoDB failure, or no membership row for the owner).
  * Callers of this function are responsible for treating null as a
@@ -265,7 +265,13 @@ async function resolveExecSpecOrgId(
   execSpec: ExecutionSpecification,
 ): Promise<string | null> {
   const project = await getProjectForOrgCheck(execSpec.projectId);
-  if (!project?.owner) {
+  if (!project) {
+    return null;
+  }
+  if (typeof project.organization === "string" && project.organization) {
+    return project.organization;
+  }
+  if (!project.owner) {
     return null;
   }
   return lookupOwnerOrganization(project.owner);
@@ -383,12 +389,11 @@ export async function cutAgentRelease(
   if (!execSpec) {
     refuseOpaque("exec spec", "not-found", input.execSpecId);
   }
-  // Cross-org check via the precedented indirect path: exec spec has no
-  // orgId field directly, but its projectId -> Project.owner ->
-  // lookupOwnerOrganization resolves the org the spec was created under
-  // (same derivation as intake-orchestration-resolver.ts's resolveOrgId()
-  // project-owner fallback). Fail CLOSED at every step - project not
-  // found, or the owner's org not resolvable, is a refusal, never a
+  // Cross-org check: the exec spec has no orgId field directly, so its
+  // projectId -> Project.organization is the org it was created under (a
+  // legacy project with none falls back to Project.owner ->
+  // lookupOwnerOrganization). Fail CLOSED at every step - project not
+  // found, or its org not resolvable, is a refusal, never a
   // silent pass-through. It runs before the status check and all refusals
   // are opaque (see OpaqueReleaseCutNotFoundError).
   const execSpecOrgId = await resolveExecSpecOrgId(execSpec);

@@ -456,6 +456,84 @@ describe("cutAgentRelease — exec spec validation", () => {
   });
 });
 
+describe("cutAgentRelease — exec spec tenant comes from the project's stored organization (CIT-839)", () => {
+  /** Happy path, but the project row is the given one. */
+  function wireProject(project: Record<string, unknown>): void {
+    mockHappyPath();
+    ddbMock.on(GetCommand).callsFake((input) => {
+      if (input.TableName === process.env.EXECUTION_SPECS_TABLE)
+        return { Item: approvedExecSpec() };
+      if (input.TableName === process.env.EVAL_RUNS_TABLE)
+        return { Item: completedEvalRun() };
+      if (input.TableName === process.env.EVAL_SUITES_TABLE)
+        return { Item: frozenSuite() };
+      if (input.TableName === process.env.PROJECTS_TABLE)
+        return { Item: { id: "project-1", ...project } };
+      if (input.TableName === process.env.USER_ORG_MEMBERSHIP_TABLE)
+        return membershipGet(input);
+      return {};
+    });
+  }
+
+  test("a project of org-OTHER whose owner has since moved into org-1 does not pass for a caller in org-1", async () => {
+    // The owner's membership today says org-1; the project stayed in org-OTHER.
+    wireProject({ owner: OWNER_IN_ORG_1, organization: "org-OTHER" });
+    await expect(
+      cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
+    ).rejects.toThrow("ValidationError: exec spec not found");
+    expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+  });
+
+  test("a project of org-1 whose owner was removed (no membership row) still releases for a caller in org-1", async () => {
+    wireProject({ owner: OWNER_UNKNOWN, organization: "org-1" });
+    const release = await cutAgentRelease(
+      baseCutInput(),
+      authContextFor("architect"),
+      "org-1",
+    );
+    expect(release.releaseId).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  test("a project of org-1 whose owner moved to org-OTHER still releases for a caller in org-1", async () => {
+    wireProject({ owner: OWNER_IN_ORG_OTHER, organization: "org-1" });
+    const release = await cutAgentRelease(
+      baseCutInput(),
+      authContextFor("architect"),
+      "org-1",
+    );
+    expect(release.releaseId).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  test("a project with a stored organization never reads the owner's membership", async () => {
+    wireProject({ owner: OWNER_IN_ORG_1, organization: "org-1" });
+    await cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1");
+    const membershipReads = ddbMock
+      .commandCalls(GetCommand)
+      .filter(
+        (c) =>
+          c.args[0].input.TableName === process.env.USER_ORG_MEMBERSHIP_TABLE,
+      );
+    expect(membershipReads).toHaveLength(0);
+  });
+
+  test("a legacy project with no organization still uses the owner's membership (refused when it names another org)", async () => {
+    wireProject({ owner: OWNER_IN_ORG_OTHER });
+    await expect(
+      cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
+    ).rejects.toThrow("ValidationError: exec spec not found");
+  });
+
+  test("an empty-string organization is treated as absent (legacy path)", async () => {
+    wireProject({ owner: OWNER_IN_ORG_1, organization: "" });
+    const release = await cutAgentRelease(
+      baseCutInput(),
+      authContextFor("architect"),
+      "org-1",
+    );
+    expect(release.releaseId).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
 describe("cutAgentRelease — opaque not-found / cross-org errors (CIT-634)", () => {
   type Kind = "registry" | "execspec" | "evalrun";
   const KINDS: Array<{ kind: Kind; message: string }> = [
