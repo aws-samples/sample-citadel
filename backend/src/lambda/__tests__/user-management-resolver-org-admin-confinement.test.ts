@@ -595,7 +595,10 @@ describe("listUsers / getUser — org-admin sees only its own organisation", () 
         ["dev-b", ORG_B],
       ].map(([Username, org]) => ({
         Username,
-        Attributes: [{ Name: "custom:organization", Value: org }],
+        Attributes: [
+          { Name: "sub", Value: `sub-${Username}` },
+          { Name: "custom:organization", Value: org },
+        ],
       })),
     });
     const out = (await handler(ev("listUsers", orgAdmin(), {}))) as Array<{

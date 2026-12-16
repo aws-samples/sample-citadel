@@ -44,7 +44,11 @@ import {
   ListGroupsCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
 import { CognitoIdentityProviderClient } from "@aws-sdk/client-cognito-identity-provider";
-import { DynamoDBDocumentClient, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  ScanCommand,
+} from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 
 const cognitoMock = mockClient(CognitoIdentityProviderClient);
@@ -52,6 +56,7 @@ const dynamoMock = mockClient(DynamoDBDocumentClient);
 
 process.env.USER_POOL_ID = "test-pool";
 process.env.ORGANISATION_TABLE = "test-orgs";
+process.env.USER_ORG_MEMBERSHIP_TABLE = "test-user-org-membership";
 
 import { handler } from "../user-management-resolver";
 
@@ -87,6 +92,7 @@ function cognitoUser(
   UserCreateDate: Date;
 } {
   const attrs = [
+    { Name: "sub", Value: `sub-${username}` },
     { Name: "email", Value: `${username}@example.com` },
     { Name: "given_name", Value: "First" },
     { Name: "family_name", Value: "Last" },
@@ -248,6 +254,15 @@ describe("empty-org safety: org-less user records never match on loose equality"
       Username: "alice",
       UserAttributes: [{ Name: "custom:organization", Value: "org-a" }],
     });
+    // CIT-855: tenancy is the membership row's. alice has a row for org-a;
+    // ghost has no row at all.
+    dynamoMock
+      .on(GetCommand)
+      .callsFake((input) =>
+        input.Key.sub === "sub-alice"
+          ? { Item: { sub: "sub-alice", orgName: "org-a" } }
+          : {},
+      );
     cognitoMock.on(ListUsersCommand).resolves({
       Users: [cognitoUser("alice", "org-a"), cognitoUser("ghost", undefined)],
     });

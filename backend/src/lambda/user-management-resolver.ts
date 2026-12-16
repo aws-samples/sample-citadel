@@ -434,9 +434,13 @@ async function listUsers(event: UserManagementResolverEvent): Promise<User[]> {
       attributes.find((attr) => attr.Name === "given_name")?.Value || "";
     const familyName =
       attributes.find((attr) => attr.Name === "family_name")?.Value || "";
-    const organization = attributes.find(
-      (attr) => attr.Name === "custom:organization",
-    )?.Value;
+    // CIT-855: the organisation is the membership row's, never the
+    // `custom:organization` display attribute. A user with no row is in no
+    // organisation and is shown to platform admins only.
+    const targetSub = attributes.find((attr) => attr.Name === "sub")?.Value;
+    const organization = targetSub
+      ? await readTargetMembershipOrg(targetSub)
+      : undefined;
 
     if (!callerIsAdmin && organization !== callerOrg) {
       continue;
@@ -516,15 +520,19 @@ async function getUser(
     attributes.find((attr) => attr.Name === "given_name")?.Value || "";
   const familyName =
     attributes.find((attr) => attr.Name === "family_name")?.Value || "";
-  const organization = attributes.find(
-    (attr) => attr.Name === "custom:organization",
-  )?.Value;
+  // CIT-855: the organisation is the membership row's, never the
+  // `custom:organization` display attribute. A target with no row is in no
+  // organisation.
+  const targetSub = attributes.find((attr) => attr.Name === "sub")?.Value;
+  const organization = targetSub
+    ? await readTargetMembershipOrg(targetSub)
+    : undefined;
 
   if (!callerIsAdmin && userId !== callerUsername) {
     // Non-admin callers may always fetch their own profile (self-lookup,
     // used by getCurrentUserProfile). For any other target, the caller's
-    // org must be resolvable and must match the target's org — fail
-    // closed otherwise (finding f21582e6).
+    // org must be resolvable and must match the target's membership-row org
+    // — fail closed otherwise (finding f21582e6).
     const callerOrg = await requireCallerOrg(event);
     if (organization !== callerOrg) {
       throw new Error("User not found or not accessible");

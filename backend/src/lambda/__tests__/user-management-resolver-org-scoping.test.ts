@@ -43,6 +43,7 @@ import {
 } from "@aws-sdk/client-cognito-identity-provider";
 import {
   DynamoDBDocumentClient,
+  GetCommand,
   ScanCommand,
   UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
@@ -65,6 +66,7 @@ function cognitoUser(username: string, org: string, statusEnabled = true) {
   return {
     Username: username,
     Attributes: [
+      { Name: "sub", Value: `sub-${username}` },
       { Name: "email", Value: `${username}@example.com` },
       { Name: "given_name", Value: "First" },
       { Name: "family_name", Value: "Last" },
@@ -108,9 +110,20 @@ function buildEvent(
   };
 }
 
+// CIT-855: tenancy comes from the membership row (keyed by sub).
+const ROW_ORG: Record<string, string> = {
+  "sub-alice": "org-a",
+  "sub-bob": "org-a",
+  "sub-carol": "org-b",
+};
+
 beforeEach(() => {
   cognitoMock.reset();
   dynamoMock.reset();
+  dynamoMock.on(GetCommand).callsFake((input) => {
+    const orgName = ROW_ORG[input.Key.sub];
+    return orgName ? { Item: { sub: input.Key.sub, orgName } } : {};
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -214,7 +227,10 @@ describe("getUser — org scoping", () => {
     });
     cognitoMock.on(AdminGetUserCommand, { Username: "bob" }).resolves({
       Username: "bob",
-      UserAttributes: [{ Name: "custom:organization", Value: "org-a" }],
+      UserAttributes: [
+        { Name: "sub", Value: "sub-bob" },
+        { Name: "custom:organization", Value: "org-a" },
+      ],
       UserStatus: "CONFIRMED",
       Enabled: true,
       UserCreateDate: new Date("2024-01-01T00:00:00Z"),
