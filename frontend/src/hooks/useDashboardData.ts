@@ -11,6 +11,7 @@ import { agentConfigService } from '../services/agentConfigService';
 import { workflowApiService } from '../services/workflowApiService';
 import { integrationServiceBackend } from '../services/integrationServiceBackend';
 import { datastoreService } from '../services/datastoreService';
+import { LOADING_SOURCES, type DashboardSources, type SourceState } from '../utils/systemHealth';
 
 const ACTIVE_STATUSES = new Set([
   'CREATED', 'IN_PROGRESS', 'ASSESSMENT_COMPLETE', 'DESIGN_COMPLETE',
@@ -41,6 +42,12 @@ export interface DashboardData {
   integrations: any[];
   dataStores: any[];
   counts: DashboardCounts;
+  /**
+   * Whether the latest call for each list succeeded. The lists above keep
+   * the last good value when a call fails; `sources` tells the System Health
+   * card not to show it as current (CIT-849).
+   */
+  sources: DashboardSources;
   loading: boolean;
   error: string | null;
   refresh: () => void;
@@ -86,6 +93,7 @@ export function useDashboardData(): DashboardData {
   const [integrations, setIntegrations] = useState<any[]>([]);
   const [dataStores, setDataStores] = useState<any[]>([]);
   const [counts, setCounts] = useState<DashboardCounts>(EMPTY_COUNTS);
+  const [sources, setSources] = useState<DashboardSources>(LOADING_SOURCES);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -117,6 +125,14 @@ export function useDashboardData(): DashboardData {
       setIntegrations(i);
       setDataStores(d);
       setCounts(computeCounts(p, a, w, i, d));
+      const stateOf = (result: PromiseSettledResult<unknown>): SourceState =>
+        result.status === 'fulfilled' ? 'ok' : 'error';
+      setSources({
+        agents: stateOf(results[1]),
+        workflows: stateOf(results[2]),
+        integrations: stateOf(results[3]),
+        dataStores: stateOf(results[4]),
+      });
 
       const failures = results.filter(r => r.status === 'rejected');
       if (failures.length > 0) {
@@ -143,5 +159,5 @@ export function useDashboardData(): DashboardData {
     };
   }, [fetchData]);
 
-  return { projects, agents, workflows, integrations, dataStores, counts, loading, error, refresh };
+  return { projects, agents, workflows, integrations, dataStores, counts, sources, loading, error, refresh };
 }

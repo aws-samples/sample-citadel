@@ -19,6 +19,7 @@ import { mockClient } from "aws-sdk-client-mock";
 const cwMock = mockClient(CloudWatchClient);
 
 import { handler } from "../platform-health-resolver";
+import { SLO_SUBSYSTEMS } from "../../../lib/slo-subsystems";
 
 type HandlerEvent = Parameters<typeof handler>[0];
 
@@ -173,5 +174,154 @@ describe("platform-health-resolver — getPlatformAlarms", () => {
     expect(source).not.toMatch(/client-sqs/);
 
     await invoke(adminEvent());
+  });
+
+  // CIT-849: the dashboard's System Health card groups the alarms by the
+  // subsystem the telemetry stack already assigns them (lib/slo-subsystems.ts).
+  describe("subsystem of each alarm (CIT-849)", () => {
+    function sloAlarm(name: string, state = "OK") {
+      return okAlarm({
+        AlarmName: `${name}-test`,
+        StateValue: state,
+        Dimensions: [],
+      });
+    }
+
+    test("every SLO alarm is returned with the id of its subsystem", async () => {
+      const expected = SLO_SUBSYSTEMS.flatMap((s) =>
+        s.alarms.map((name) => ({ name: `${name}-test`, id: s.id })),
+      );
+      cwMock.on(DescribeAlarmsCommand).resolves({
+        MetricAlarms: expected.map((e) =>
+          sloAlarm(e.name.replace(/-test$/, "")),
+        ),
+      });
+
+      const result = await invoke(adminEvent());
+
+      const bySubsystem = Object.fromEntries(
+        result.alarms.map((a) => [a.alarmName, a.subsystem]),
+      );
+      for (const e of expected) {
+        expect(bySubsystem[e.name]).toBe(e.id);
+      }
+    });
+
+    test("governance alarms carry the governance subsystem", async () => {
+      cwMock.on(DescribeAlarmsCommand).resolves({
+        MetricAlarms: [sloAlarm("citadel-role-gate-mode-unresolved", "ALARM")],
+      });
+
+      const result = await invoke(adminEvent());
+
+      expect(result.alarms[0].subsystem).toBe("governance");
+    });
+
+    test("an alarm outside every subsystem has a null subsystem", async () => {
+      cwMock.on(DescribeAlarmsCommand).resolves({
+        MetricAlarms: [
+          okAlarm({ AlarmName: "citadel-registry-sync-dlq-test" }),
+        ],
+      });
+
+      const result = await invoke(adminEvent());
+
+      expect(result.alarms[0].subsystem).toBeNull();
+    });
+
+    test("a name that only starts like a member (dlq-not-empty-shared vs dlq-not-empty) maps to its own member", async () => {
+      cwMock.on(DescribeAlarmsCommand).resolves({
+        MetricAlarms: [
+          sloAlarm("citadel-dlq-not-empty-shared"),
+          okAlarm({ AlarmName: "citadel-dlq-not-empty-other-test" }),
+        ],
+      });
+
+      const result = await invoke(adminEvent());
+
+      expect(result.alarms[0].subsystem).toBe("workflow");
+      expect(result.alarms[1].subsystem).toBeNull();
+    });
+
+    test("the environment suffix of another environment does not match", async () => {
+      cwMock.on(DescribeAlarmsCommand).resolves({
+        MetricAlarms: [
+          okAlarm({ AlarmName: "citadel-appsync-5xx-prod", Dimensions: [] }),
+        ],
+      });
+
+      const result = await invoke(adminEvent());
+
+      expect(result.alarms[0].subsystem).toBeNull();
+    });
+
+    test("without ENVIRONMENT no alarm is placed in a subsystem", async () => {
+      delete process.env.ENVIRONMENT;
+      cwMock.on(DescribeAlarmsCommand).resolves({
+        MetricAlarms: [sloAlarm("citadel-appsync-5xx")],
+      });
+
+      const result = await invoke(adminEvent());
+
+      expect(result.alarms[0].subsystem).toBeNull();
+    });
+  });
+
+  // CIT-849: the card says "All clear" from this list, so it must be the
+  // whole list. DescribeAlarms returns 50 records a page.
+  describe("pagination (CIT-849)", () => {
+    test("follows NextToken and returns the alarms of every page", async () => {
+      cwMock
+        .on(DescribeAlarmsCommand)
+        .resolvesOnce({
+          MetricAlarms: [okAlarm({ AlarmName: "citadel-a-test" })],
+          NextToken: "page-2",
+        })
+        .resolvesOnce({
+          MetricAlarms: [dlqAlarm({ AlarmName: "citadel-b-test" })],
+        });
+
+      const result = await invoke(adminEvent());
+
+      expect(result.configured).toBe(true);
+      expect(result.alarms.map((a) => a.alarmName)).toEqual([
+        "citadel-a-test",
+        "citadel-b-test",
+      ]);
+      const calls = cwMock.commandCalls(DescribeAlarmsCommand);
+      expect(calls).toHaveLength(2);
+      expect(calls[1].args[0].input).toMatchObject({
+        AlarmNamePrefix: "citadel-",
+        NextToken: "page-2",
+      });
+    });
+
+    test("a page that fails part way gives configured:false, never a partial list", async () => {
+      cwMock
+        .on(DescribeAlarmsCommand)
+        .resolvesOnce({
+          MetricAlarms: [okAlarm({ AlarmName: "citadel-a-test" })],
+          NextToken: "page-2",
+        })
+        .rejectsOnce(new Error("Throttling"));
+
+      const result = await invoke(adminEvent());
+
+      expect(result).toEqual({ configured: false, alarms: [] });
+    });
+
+    test("stops after a bounded number of pages if the token never ends", async () => {
+      cwMock.on(DescribeAlarmsCommand).resolves({
+        MetricAlarms: [okAlarm({ AlarmName: "citadel-loop-test" })],
+        NextToken: "again",
+      });
+
+      const result = await invoke(adminEvent());
+
+      expect(result).toEqual({ configured: false, alarms: [] });
+      expect(
+        cwMock.commandCalls(DescribeAlarmsCommand).length,
+      ).toBeLessThanOrEqual(20);
+    });
   });
 });

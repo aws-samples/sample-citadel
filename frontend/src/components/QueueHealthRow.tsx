@@ -15,18 +15,28 @@
  *                    A tooltip on the row lists raw alarm names and reasons.
  *  - unauthorised    an admin whose query was rejected: "Unavailable" with a
  *                    ghost Retry button.
+ *
+ * The card's other alarm rows (Overall Health, Security Status) read the same
+ * alarm list. SystemHealthRows polls it once and passes it in as `result`; the
+ * row then starts no poll of its own. Without `result` it polls as before.
  */
 import { AlertTriangle, CheckCircle2, CircleHelp, Inbox } from 'lucide-react';
 import { useOrganization } from '../contexts/OrganizationContext';
-import { usePlatformAlarms } from '../hooks/usePlatformAlarms';
+import { usePlatformAlarms, type UseePlatformAlarmsResult } from '../hooks/usePlatformAlarms';
 import { selectAttentionAlarms, summariseAttentionAlarms } from '../utils/queueHealth';
 import { Button } from './ui/button';
 import { Skeleton } from './ui/skeleton';
 import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 
-export function QueueHealthRow() {
+export interface QueueHealthRowProps {
+  /** The alarm list, when the parent has already polled it. */
+  result?: UseePlatformAlarmsResult;
+}
+
+export function QueueHealthRow({ result }: QueueHealthRowProps = {}) {
   const { isAdmin } = useOrganization();
-  const { status, alarms, refresh } = usePlatformAlarms({ enabled: isAdmin });
+  const own = usePlatformAlarms({ enabled: isAdmin && !result });
+  const { status, alarms, refresh } = result ?? own;
 
   if (!isAdmin) {
     return null;
