@@ -1182,6 +1182,33 @@ describe("Registry-backed CRUD functions (task 6.4)", () => {
       );
     });
 
+    test("CIT-854: stores the manifest without the server-reserved keys and keeps the rest", async () => {
+      mockGetResource.mockResolvedValue(existingRecord);
+      mockUpdateResource.mockResolvedValue(existingRecord);
+
+      await publishAgentManifestRegistry(
+        "agent-1",
+        JSON.stringify({
+          ...validManifest,
+          tools: ["tool1"],
+          orgId: "org-evil",
+          access: { "developer-1": { role: "owner" } },
+          createdBy: "developer-1",
+          status: "APPROVED",
+          decidedBy: "developer-1",
+        }),
+        architectEvent,
+      );
+
+      const update = mockUpdateResource.mock.calls[0][2] as {
+        customMetadata: string;
+      };
+      const stored = JSON.parse(update.customMetadata);
+      expect(stored.manifest).toEqual({ ...validManifest, tools: ["tool1"] });
+      // The record's own tenant stamp is untouched.
+      expect(stored.orgId).toBe("test-org-a");
+    });
+
     test("returns mapped AgentConfig", async () => {
       mockGetResource.mockResolvedValue(existingRecord);
       mockUpdateResource.mockResolvedValue(existingRecord);

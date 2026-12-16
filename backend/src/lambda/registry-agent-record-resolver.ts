@@ -960,11 +960,32 @@ async function commitManifestMutation<C = undefined>(opts: {
     if (!preRecord) {
       throw new Error("App not found");
     }
+    // Kind guard (CIT-854, Continuum 01a281077d42): agents, apps and tools
+    // share the registry's `agent` record type and recordId space, and only
+    // getApp/deleteApp checked kind before this fix. Every OTHER content
+    // mutation reaches storage through this one function, so gating here
+    // covers commitManifestMutation's full caller set (updateApp's non-
+    // decision path, addAppComponent/updateAgentBinding via
+    // runWorkflowBindingUnderLock, grantAppAccess, revokeAppAccess,
+    // setAppConfigSchema/Values, setAppAuthConfig, the API-key handlers).
+    // Decision-only updateApp calls (approve/reject) never reach this
+    // function — they return before commitManifestMutation is called — so
+    // this guard cannot block the approvals queue's use of updateApp on an
+    // agent or tool record.
+    if (resolveKind(preRecord) !== "app") {
+      throw new Error("App not found");
+    }
     await assertManifestAccess(appId, preRecord, access.event, access.role);
   }
   return withManifestLock(appId, async (lock) => {
     const record = await getRegistryService().getResource("agent", appId);
     if (!record) {
+      throw new Error("App not found");
+    }
+    // Re-checked under the lock against the fresh record, mirroring the
+    // access re-check immediately below: the pre-lock read is only a gate,
+    // never trusted for the write (see this function's doc comment).
+    if (resolveKind(record) !== "app") {
       throw new Error("App not found");
     }
     if (access) {
@@ -1385,6 +1406,28 @@ function readRawManifestOrgId(record: RegistryRecord): string | undefined {
  */
 function readAppOrgId(record: RegistryRecord): string | undefined {
   const orgId = readManifest(record).orgId ?? parseDescriptor(record).orgId;
+  return typeof orgId === "string" && orgId.length > 0 ? orgId : undefined;
+}
+
+/**
+ * The organisation a registry decision (APPROVED / REJECTED) is recorded
+ * under: the governance-ledger rows, the name-keyed agents-table row and the
+ * app.status event (CIT-854, Continuum 01a281077d42).
+ *
+ * An app record keeps `readAppOrgId` (manifest first, then the descriptor):
+ * CIT-770 established that order for a genuine app. An agent or tool record's
+ * manifest is caller-written (publishAgentManifest, importAgent, an accepted
+ * proposed manifest), so `manifest.orgId` there cannot be trusted. For those
+ * kinds the organisation is only the server-stamped top-level descriptor
+ * `orgId`; when that is absent or blank the result is `undefined` and the
+ * caller fails closed, so a manifest stored before the writers stripped
+ * reserved keys cannot move a decision into another organisation.
+ */
+function decisionOrgIdOf(record: RegistryRecord): string | undefined {
+  if (resolveKind(record) === "app") {
+    return readAppOrgId(record);
+  }
+  const orgId = parseDescriptor(record).orgId;
   return typeof orgId === "string" && orgId.length > 0 ? orgId : undefined;
 }
 
@@ -2548,12 +2591,17 @@ async function updateApp(
       );
     }
 
-    // The ledger row needs the record's own organisation (CIT-770). Resolved
-    // the way the read path does (readAppOrgId: the manifest's, else the
-    // descriptor's top-level orgId that createAgentConfig writes), from the
-    // stored record and never from the request. Checked BEFORE the first
-    // write: a decision that could not be recorded is not applied.
-    const decisionOrgId = readAppOrgId(existing);
+    // The ledger row needs the record's own organisation (CIT-770), taken
+    // from the stored record and never from the request. Checked BEFORE the
+    // first write: a decision that could not be recorded is not applied.
+    //
+    // CIT-854 (Continuum 01a281077d42): for an app that is the manifest's
+    // orgId, else the descriptor's (CIT-770). For an agent or tool record it
+    // is the server-stamped top-level descriptor `orgId` only, because that
+    // kind's manifest is caller-written and a forged `manifest.orgId` would
+    // otherwise move the ledger rows, the name-keyed agents row and the
+    // app.status event into another organisation (see decisionOrgIdOf).
+    const decisionOrgId = decisionOrgIdOf(existing);
     if (!decisionOrgId) {
       throw new Error(
         `Cannot ${input.status === "APPROVED" ? "approve" : "reject"} app ${input.appId}: it has no organisation, so the decision cannot be recorded.`,
@@ -2694,7 +2742,7 @@ async function updateApp(
               name: typeof recordName === "string" ? recordName : undefined,
               status: input.status,
               recordId: input.appId,
-              orgId: existingProjection.orgId,
+              orgId: decisionOrgId,
             },
             callerUserId,
           );
@@ -2749,7 +2797,7 @@ async function updateApp(
 
     await emitEvent(`app.status.${previousStatus}_to_${newStatus}`, {
       appId: input.appId,
-      orgId: existingProjection.orgId,
+      orgId: decisionOrgId,
       previousStatus: existingProjection.status,
       newStatus: input.status,
       userId,
@@ -3221,6 +3269,13 @@ async function runWorkflowBindingUnderLock(
   if (!preRecord) {
     throw new Error("App not found");
   }
+  // Kind guard (CIT-854): see commitManifestMutation's identical guard.
+  // bindWorkflowToApp/unbindWorkflowFromApp write the manifest's
+  // workflowIds mirror through this function, so an agent or tool record
+  // must be refused the same way.
+  if (resolveKind(preRecord) !== "app") {
+    throw new Error("App not found");
+  }
   if (event !== undefined) {
     await assertManifestAccess(appId, preRecord, event, "editor");
   }
@@ -3228,6 +3283,9 @@ async function runWorkflowBindingUnderLock(
   return withManifestLock(appId, async (lock) => {
     const record = await getRegistryService().getResource("agent", appId);
     if (!record) {
+      throw new Error("App not found");
+    }
+    if (resolveKind(record) !== "app") {
       throw new Error("App not found");
     }
     if (event !== undefined) {
@@ -4139,6 +4197,11 @@ async function listAppApiKeys(appId: string, event: unknown): Promise<unknown> {
   if (!record) {
     throw new Error("App not found");
   }
+  // Kind guard (CIT-854): this handler does not go through
+  // commitManifestMutation, so it needs its own check.
+  if (resolveKind(record) !== "app") {
+    throw new Error("App not found");
+  }
   await assertManifestAccess(appId, record, event, "viewer");
 
   return listAppApiKeysImpl(appId, getSharedDeps());
@@ -4194,6 +4257,10 @@ async function listAppAccessEntries(
   if (!record) {
     throw new Error("App not found");
   }
+  // Kind guard (CIT-854): see listAppApiKeys's identical guard.
+  if (resolveKind(record) !== "app") {
+    throw new Error("App not found");
+  }
 
   await assertManifestAccess(appId, record, event, "viewer");
 
@@ -4243,6 +4310,10 @@ async function getAppMetrics(
   if (!record) {
     throw new Error("App not found");
   }
+  // Kind guard (CIT-854): see listAppApiKeys's identical guard.
+  if (resolveKind(record) !== "app") {
+    throw new Error("App not found");
+  }
   await assertManifestAccess(appId, record, event, "viewer");
 
   return getAppMetricsImpl(appId, startTime, endTime, getSharedDeps());
@@ -4285,6 +4356,10 @@ async function createAppApiKey(
   if (!record) {
     throw new Error("App not found");
   }
+  // Kind guard (CIT-854): see listAppApiKeys's identical guard.
+  if (resolveKind(record) !== "app") {
+    throw new Error("App not found");
+  }
   await assertManifestAccess(appId, record, event, "editor");
 
   const result = await createAppApiKeyImpl(
@@ -4320,6 +4395,10 @@ async function revokeAppApiKey(
   if (!record) {
     throw new Error("App not found");
   }
+  // Kind guard (CIT-854): see listAppApiKeys's identical guard.
+  if (resolveKind(record) !== "app") {
+    throw new Error("App not found");
+  }
   await assertManifestAccess(appId, record, event, "editor");
 
   return revokeAppApiKeyImpl(appId, keyId, userId, getSharedDeps());
@@ -4334,6 +4413,10 @@ async function rotateAppApiKey(
   // Editor-gate (finding 8f8fd119) — BEFORE any key generation/revocation.
   const record = await getRegistryService().getResource("agent", appId);
   if (!record) {
+    throw new Error("App not found");
+  }
+  // Kind guard (CIT-854): see listAppApiKeys's identical guard.
+  if (resolveKind(record) !== "app") {
     throw new Error("App not found");
   }
   await assertManifestAccess(appId, record, event, "editor");

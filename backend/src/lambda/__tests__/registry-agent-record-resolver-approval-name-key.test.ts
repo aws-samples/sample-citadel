@@ -156,6 +156,10 @@ function seedRecord(
     status,
     customDescriptorContent: JSON.stringify({
       citadelKind: kind,
+      // CIT-854: a decision on an agent record takes its organisation from
+      // the server-stamped top-level orgId (createAgentConfig and importAgent
+      // stamp it), so the fixture carries it like a real record does.
+      orgId: "org-1",
       ...(kind === "app" ? { appId: recordId } : {}),
       manifest,
     }),

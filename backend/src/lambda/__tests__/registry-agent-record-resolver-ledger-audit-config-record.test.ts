@@ -7,8 +7,11 @@
  * path took the ledger organisation from `manifest.orgId` only, so the decision
  * was applied and the ledger write then failed for a blank organisation.
  *
- *   - the organisation is resolved the way the read path does it (manifest
- *     first, then the descriptor's own orgId), never from client input
+ *   - the organisation is resolved from the stored record, never from client
+ *     input: for an app the way the read path does it (manifest first, then
+ *     the descriptor's own orgId); for an agent or tool record only the
+ *     server-stamped descriptor orgId (CIT-854: that kind's manifest is
+ *     caller-written)
  *   - a record with no resolvable organisation is refused BEFORE any write
  */
 
@@ -176,9 +179,32 @@ describe("registry-approval ledger row for a createAgentConfig-shaped record (CI
     );
   });
 
-  it("takes the organisation from the manifest when the record has one, not from the descriptor top level", async () => {
+  // CIT-854 (changed deliberately): this test asserted manifest-first for a
+  // record with citadelKind "agent". The manifest of an agent record is
+  // caller-written, so the descriptor's own orgId now wins for that kind.
+  it("takes the organisation from the descriptor top level, not from the manifest, for an agent record", async () => {
     seedConfigRecord({
       ...CONFIG_DESCRIPTOR,
+      orgId: "org-top",
+      manifest: {
+        orgId: "org-manifest",
+        version: 1,
+        status: "PENDING_APPROVAL",
+      },
+    });
+
+    await invokeHandler(adminEvent({ appId: "cfg-1", status: "APPROVED" }));
+
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(2);
+    expect(mockWriteAuditRow.mock.calls[0][0].orgId).toBe("org-top");
+    expect(mockWriteAuditRow.mock.calls[1][0].orgId).toBe("org-top");
+  });
+
+  // CIT-854 (new): the app case keeps the CIT-770 order, manifest first.
+  it("takes the organisation from the manifest when the record is an app and has one, not from the descriptor top level", async () => {
+    seedConfigRecord({
+      ...CONFIG_DESCRIPTOR,
+      citadelKind: "app",
       orgId: "org-top",
       manifest: {
         orgId: "org-manifest",
@@ -215,9 +241,16 @@ describe("registry-approval ledger row for a createAgentConfig-shaped record (CI
     ["a descriptor with no orgId and no manifest", { citadelKind: "agent" }],
     ["a blank top-level orgId", { citadelKind: "agent", orgId: "" }],
     ["a non-string top-level orgId", { citadelKind: "agent", orgId: 7 }],
+    // CIT-854 (changed deliberately): this entry had no citadelKind, which
+    // infers "agent" and now resolves to the descriptor's org-9. It is an app
+    // here so it still covers the manifest-first refusal for a blank orgId.
     [
-      "a blank manifest orgId",
-      { orgId: "org-9", manifest: { orgId: "", version: 1 } },
+      "a blank manifest orgId on an app",
+      {
+        citadelKind: "app",
+        orgId: "org-9",
+        manifest: { orgId: "", version: 1 },
+      },
     ],
   ])(
     "refuses to approve a record with %s, before any registry or ledger write",
@@ -233,6 +266,22 @@ describe("registry-approval ledger row for a createAgentConfig-shaped record (CI
       expect(mockWriteAuditRow).not.toHaveBeenCalled();
     },
   );
+
+  // CIT-854 (new): a blank manifest orgId on an agent record no longer
+  // matters, the descriptor's orgId decides.
+  it("approves an agent record with a blank manifest orgId under its descriptor organisation", async () => {
+    seedConfigRecord({
+      citadelKind: "agent",
+      orgId: "org-9",
+      manifest: { orgId: "", version: 1 },
+    });
+
+    await invokeHandler(adminEvent({ appId: "cfg-1", status: "APPROVED" }));
+
+    expect(await storedStatus()).toBe("APPROVED");
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(2);
+    expect(mockWriteAuditRow.mock.calls[0][0].orgId).toBe("org-9");
+  });
 
   it("refuses to reject a record with no resolvable organisation, before any registry or ledger write", async () => {
     seedConfigRecord({ citadelKind: "agent" });
