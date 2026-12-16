@@ -210,7 +210,24 @@ call applies the same rule as `getAgentConfig` (`callerMayReadRecordById`), and
 any other caller, an architect included, gets the text of a missing record
 (`Agent config not found`) and nothing is written. A `DRAFT` with no recorded
 creator can be changed by an admin or an architect of the organisation, not by
-other members. `updateToolConfig` and `deleteToolConfig` on the Registry path apply the same
+other members. When the saved config carries `requiredPermissions.integrations` (CIT-847),
+`updateAgentConfig` writes that list into the record's descriptor, in the
+executable `config` that registry-sync projects to the agents-table row and in
+the top-level `requiredPermissions` mirror, and changes nothing else in
+`requiredPermissions`. Each id the save adds is looked up on the integrations
+table's `IntegrationIdIndex` and must belong to the organisation of the record
+(or be shared with every organisation); an unknown id, an id of another
+organisation, a record without an organisation, a missing table and a failed
+read all refuse the whole save with one text, before anything is written. An
+id the agent already declares is kept without a lookup. At most 25 ids. A config
+without the list, and a call without a config, leave the declaration alone.
+`getAgentConfig` returns the descriptor's `requiredPermissions` in `config`, so
+the details view shows what the brokers enforce. The save returns the agent
+with its settled `registryStatus`, which the Agent Catalog shows on the card
+while its own list read, taken from the projection, is still older than the
+save.
+
+`updateToolConfig` and `deleteToolConfig` on the Registry path apply the same
 rule to a `DRAFT` tool (`Tool config not found`; CIT-767, CIT-822). The other by-id agent writes apply the
 same rule to a `DRAFT` through one helper, `assertMayWriteRecordById`
 (CIT-774): `updateAgentCode` (`Access denied: agent <id> not found`),

@@ -247,6 +247,26 @@ describe('AgentDetails — confirm before saving content edits to an approved re
   });
 });
 
+describe('AgentDetails — reports what the save returned (CIT-848)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    (agentConfigService.getAgentCode as jest.Mock).mockRejectedValue(new Error('no code'));
+  });
+
+  it('passes the agent as the config save returned it to onSave', async () => {
+    const returned = { agentId: 'agent-1', registryStatus: 'DRAFT', state: 'maintenance', updatedAt: '2026-12-16T06:59:28.565Z' };
+    (agentConfigService.getAgentConfig as jest.Mock).mockResolvedValue(makeRegistryAgent('maintenance', 'DRAFT'));
+    (agentConfigService.updateAgentConfig as jest.Mock).mockResolvedValue(returned);
+    const onSave = jest.fn();
+
+    render(<AgentDetails agentId="agent-1" onBack={jest.fn()} onSave={onSave} />);
+    await waitFor(() => expect(screen.getByText('Save Details')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Save Details'));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(returned));
+  });
+});
+
 describe('AgentDetails — confirm before saving code edits to an approved registry record', () => {
   beforeEach(() => {
     jest.clearAllMocks();

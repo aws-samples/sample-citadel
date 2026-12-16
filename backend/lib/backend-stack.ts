@@ -1305,6 +1305,9 @@ export class BackendStack extends cdk.Stack {
           // reads the role-gate mode on an admin write to another
           // organisation's row. Unset, the mode resolves to strict.
           ROLE_GATE_PARAMETER: roleGateParameterName,
+          // CIT-847: a save that adds an integration to an agent checks the id
+          // against the organisation of the record (one Query, grant below).
+          INTEGRATIONS_TABLE: integrationsTable.tableName,
         },
         memorySize: 512,
         timeout: cdk.Duration.seconds(30),
@@ -1554,6 +1557,16 @@ export class BackendStack extends cdk.Stack {
     this.agentConfigTable.grantReadWriteData(agentConfigResolverFunction);
     // Tag-policy enforcement: read-only access to the organisations table.
     organisationTable.grantReadData(agentConfigResolverFunction);
+    // CIT-847: one Query on IntegrationIdIndex, to look up the organisation of
+    // each integration a save adds to an agent. No other action and no
+    // table-level grant.
+    agentConfigResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:Query"],
+        resources: [`${integrationsTable.tableArn}/index/IntegrationIdIndex`],
+      }),
+    );
     // Role gate (CIT-657 PR 4): read the enforcement-mode parameter only.
     agentConfigResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
