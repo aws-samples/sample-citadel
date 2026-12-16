@@ -47,7 +47,7 @@ const BASE_URL_RE = /^https:\/\/([A-Za-z0-9.-]{1,253})(\/[^?#\\\s]*)?$/;
 /** Dotted labels that end in an alphabetic label: no IP literal fits this. */
 const HOST_RE =
   /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/;
-const PATH_CHARS_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=:@%/]*$/;
+const PATH_CHARS_RE = /^[A-Za-z0-9\-._~!$&'()*+,=:@%/]*$/;
 const AUTH_HEADER_RE = /^[A-Za-z][A-Za-z0-9-]{0,63}$/;
 const QUERY_KEY_RE = /^[A-Za-z0-9_.[\]-]{1,64}$/;
 const SECRET_ARN_RE =
@@ -98,10 +98,14 @@ export function secretNamePrefix(orgId: string): string {
 /**
  * True when `path` ("/a/b", "/a/", "/") has only plain segments: no empty
  * segment in the middle, no `.` or `..` even when percent-encoded, no encoded
- * separator or control character, no bad escape.
+ * separator or control character, no bad escape, and nothing an upstream may
+ * decode a second time or read as a path parameter: no `;` (also as `%3b`) and
+ * no `%25`. `/..;/x` and `/%252e%252e/x` pass a single decode as plain
+ * segments, yet a server that strips `;x` or decodes twice reads `..` (CIT-838).
  */
 export function hasOnlyPlainSegments(path: string): boolean {
   if (!PATH_CHARS_RE.test(path) || !path.startsWith("/")) return false;
+  if (path.includes("%25")) return false;
   const segments = path.slice(1).split("/");
   for (let i = 0; i < segments.length; i++) {
     const segment = segments[i];
@@ -116,6 +120,7 @@ export function hasOnlyPlainSegments(path: string): boolean {
       return false;
     }
     if (decoded === "." || decoded === "..") return false;
+    if (decoded.includes(";")) return false;
     // eslint-disable-next-line no-control-regex
     if (/[/\\\x00-\x1f\x7f]/.test(decoded)) return false;
   }
