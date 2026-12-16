@@ -37,6 +37,12 @@ const PINNED = ["execution-resolver.ts", "app-invoke-handler.ts"];
 // eval-runner.ts dispatchExecutionCase starts runs with no snapshot and no
 // PUBLISHED or organisation check. Listed so the meta-test stays exact; when
 // CIT-842 pins it, move it to PINNED.
+//
+// Decision D32 (option A) closed CIT-842 as no attacker path: the only caller
+// of this dispatch is startEvalRun, which admits an agentTargetId only when it
+// is an agent-configs row of the suite's organisation (or the all-organisations
+// sentinel). eval-run-agent-target-gate-pin.test.ts pins that gate and the
+// single caller, so this entry stays until the dispatch itself is pinned.
 const KNOWN_UNPINNED = ["eval-runner.ts"];
 
 describe("execution start snapshot coverage guard (CIT-840)", () => {
