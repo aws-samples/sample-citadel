@@ -352,3 +352,25 @@ describe('a null list element (CIT-802)', () => {
     expect(result.map((a) => a.agentId)).toEqual(['a-1']);
   });
 });
+
+describe('updateAgentConfig mutation (CIT-848)', () => {
+  beforeEach(() => { jest.clearAllMocks(); clearQueryCache(); });
+
+  it('selects the registry status, so the caller sees the status the save left the agent in', async () => {
+    (serverService.mutate as jest.Mock).mockResolvedValue({
+      updateAgentConfig: {
+        agentId: 'a-1',
+        config: '{}',
+        state: 'maintenance',
+        registryStatus: 'DRAFT',
+        updatedAt: '2026-12-16T06:59:28.565Z',
+      },
+    });
+
+    const saved = await agentConfigService.updateAgentConfig({ agentId: 'a-1', config: {} });
+
+    const document = (serverService.mutate as jest.Mock).mock.calls[0][0] as string;
+    expect(document).toMatch(/updateAgentConfig\(input: \$input\) \{[^}]*registryStatus/);
+    expect(saved.registryStatus).toBe('DRAFT');
+  });
+});

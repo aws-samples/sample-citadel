@@ -144,6 +144,7 @@ const updateAgentConfigMutation = `
       state
       categories
       tags
+      registryStatus
       createdAt
       updatedAt
     }

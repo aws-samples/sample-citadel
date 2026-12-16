@@ -34,6 +34,7 @@ import {
   redactInvocationSecretRefFromConfig,
 } from "../utils/invocation-redact";
 import { isSystemOrg } from "../utils/org-constants";
+import { overlayRequiredPermissions } from "../utils/agent-declared-integrations";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -2587,10 +2588,15 @@ export class RegistryService {
     // still carry it inline in the description).
     // The reference to a stored invocation secret is not returned either
     // (CIT-776); the invoke path reads it from the record.
-    const enrichedConfig = redactInvocationSecretRefFromConfig(
-      redactInvocationExternalIdFromConfig(
-        RegistryService.ensureConfigDescription(configJson, description),
+    // The declared permissions come from the descriptor, the copy the brokers
+    // enforce, not from the description (CIT-847).
+    const enrichedConfig = overlayRequiredPermissions(
+      redactInvocationSecretRefFromConfig(
+        redactInvocationExternalIdFromConfig(
+          RegistryService.ensureConfigDescription(configJson, description),
+        ),
       ),
+      meta as unknown as Record<string, unknown>,
     );
 
     return {

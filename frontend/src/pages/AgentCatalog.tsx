@@ -5,6 +5,7 @@ import { Badge } from '../components/ui/badge';
 import { agentConfigService, AgentConfig, AgentConfigList } from '../services/agentConfigService';
 import { SkippedAgentsNotice } from '../components/SkippedAgentsNotice';
 import { AgentDetails } from '../components/AgentDetails';
+import { savedStatusOf, withSavedStatus, type SavedAgentStatus } from '../components/agent-saved-status';
 import { CreateAgentWizard } from '../components/CreateAgentWizard';
 import { AgentCard } from '../components/AgentCard';
 import { TaskRunner } from '../components/TaskRunner';
@@ -43,6 +44,8 @@ export function AgentCatalog() {
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [agents, setAgents] = useState<AgentConfig[]>([]);
+  // The status each save answered, shown over a list row older than the save (CIT-848).
+  const [savedStatus, setSavedStatus] = useState<Record<string, SavedAgentStatus>>({});
   // Null list elements the agent service skipped (CIT-802).
   const [skippedCount, setSkippedCount] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -64,6 +67,13 @@ export function AgentCatalog() {
   useEffect(() => {
     loadAgents();
   }, []);
+
+  const rememberSaved = (saved: AgentConfig | undefined | null) => {
+    const status = savedStatusOf(saved);
+    if (saved && status) {
+      setSavedStatus((prev) => ({ ...prev, [saved.agentId]: status }));
+    }
+  };
 
   const loadAgents = async () => {
     try {
@@ -100,10 +110,11 @@ export function AgentCatalog() {
             ? 'maintenance'
             : 'inactive'
           : 'active';
-      await agentConfigService.updateAgentConfig({
+      const saved = await agentConfigService.updateAgentConfig({
         agentId: agent.agentId,
         state: newState,
       });
+      rememberSaved(saved);
       await loadAgents();
     } catch (err: any) {
       setError(err.message || 'Failed to update agent state');
@@ -118,10 +129,11 @@ export function AgentCatalog() {
   const handleDeprecate = async (agent: AgentConfig) => {
     try {
       setError(null);
-      await agentConfigService.updateAgentConfig({
+      const saved = await agentConfigService.updateAgentConfig({
         agentId: agent.agentId,
         state: 'maintenance',
       });
+      rememberSaved(saved);
       await loadAgents();
     } catch (err: any) {
       setError(err.message || 'Failed to deprecate agent');
@@ -166,17 +178,24 @@ export function AgentCatalog() {
     loadAgents(); // Refresh the list
   };
 
+  // The details page reports what its save returned, so the card shows the
+  // status the save left the agent in even if the list read is older.
+  const handleAgentSaved = (saved?: AgentConfig) => {
+    rememberSaved(saved);
+    handleBackToCatalog();
+  };
+
   // The list can return the same agentId twice; keep the first occurrence so
   // cards, keys and category counts agree.
   const uniqueAgents = useMemo(() => {
     const byId = new Map<string, AgentConfig>();
-    agents.forEach((agent) => {
+    withSavedStatus(agents, savedStatus).forEach((agent) => {
       if (!byId.has(agent.agentId)) {
         byId.set(agent.agentId, agent);
       }
     });
     return Array.from(byId.values());
-  }, [agents]);
+  }, [agents, savedStatus]);
 
   // Generate categories from agents (must be before early returns)
   const categories = useMemo(() => {
@@ -264,7 +283,7 @@ export function AgentCatalog() {
       <AgentDetails
         agentId={selectedAgentId}
         onBack={handleBackToCatalog}
-        onSave={handleBackToCatalog}
+        onSave={handleAgentSaved}
       />
     );
   }

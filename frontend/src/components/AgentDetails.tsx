@@ -33,7 +33,8 @@ interface AgentDetailsProps {
   agentId?: string;
   isCreating?: boolean;
   onBack: () => void;
-  onSave?: () => void;
+  /** Called after a save, with the agent as the save returned it (its registry status). */
+  onSave?: (saved?: AgentConfig) => void;
 }
 
 /**
@@ -270,6 +271,8 @@ def handler(event, context):
       setError(null);
       setTagErrors([]);
 
+      let saved: AgentConfig | undefined;
+
       if (isCreating) {
         await agentConfigService.createAgentConfig({
           agentId: formData.agentId,
@@ -290,7 +293,7 @@ def handler(event, context):
         // Only send tags when the user actually changed them.
         const tagsChanged = JSON.stringify(tags) !== JSON.stringify(initialTagsRef.current);
 
-        await agentConfigService.updateAgentConfig({
+        saved = await agentConfigService.updateAgentConfig({
           agentId: agent.agentId,
           config: updatedConfig,
           ...(tagsChanged ? { tags } : {}),
@@ -301,7 +304,7 @@ def handler(event, context):
 
       setIsEditingDetails(false);
       if (onSave) {
-        onSave();
+        onSave(saved);
       }
       if (!isCreating) {
         await loadAgent();
@@ -327,6 +330,8 @@ def handler(event, context):
         return;
       }
 
+      let saved: AgentConfig | undefined;
+
       // Save the code first
       await agentConfigService.updateAgentCode(agentIdToUse, agentCode);
       setOriginalAgentCode(agentCode);
@@ -342,7 +347,7 @@ def handler(event, context):
           version: newVersion,
         };
 
-        await agentConfigService.updateAgentConfig({
+        saved = await agentConfigService.updateAgentConfig({
           agentId: agent.agentId,
           config: updatedConfig,
         });
@@ -354,7 +359,7 @@ def handler(event, context):
       }
       
       if (onSave) {
-        onSave();
+        onSave(saved);
       }
     } catch (err: any) {
       setError(err.message || 'Failed to save agent code');
@@ -415,13 +420,13 @@ def handler(event, context):
       // 'active'. The registry-backed 'active' -> Deprecate path is routed
       // through handleDeprecateConfirm below instead.
       const newState = agent.state === 'active' ? 'inactive' : 'active';
-      await agentConfigService.updateAgentConfig({
+      const saved = await agentConfigService.updateAgentConfig({
         agentId: agent.agentId,
         state: newState,
       });
       await loadAgent();
       if (onSave) {
-        onSave();
+        onSave(saved);
       }
     } catch (err: any) {
       setError(err.message || 'Failed to update agent state');
@@ -433,13 +438,13 @@ def handler(event, context):
     setShowDeprecateConfirm(false);
     try {
       setError(null);
-      await agentConfigService.updateAgentConfig({
+      const saved = await agentConfigService.updateAgentConfig({
         agentId: agent.agentId,
         state: 'maintenance',
       });
       await loadAgent();
       if (onSave) {
-        onSave();
+        onSave(saved);
       }
     } catch (err: any) {
       setError(err.message || 'Failed to deprecate agent');

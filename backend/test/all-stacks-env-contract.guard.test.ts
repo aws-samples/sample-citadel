@@ -278,8 +278,10 @@ const EXCLUDED: Classified[] = [
       // The ledger row's ttl, stamped by the audit row writer that
       // GOVERNANCE_LEDGER_TABLE above belongs to (CIT-649).
       "LEDGER_RETENTION_DAYS",
+      // The declared-integrations lookup of updateAgentConfigRegistry (CIT-847).
+      "INTEGRATIONS_TABLE",
     ],
-    "Sibling-module attribution: only getRegistryService/validateImportDescriptor and adr helpers are used, not the paths that read these (deleteAgentConfigRegistry's reference check and audit row included).",
+    "Sibling-module attribution: only getRegistryService/validateImportDescriptor and adr helpers are used, not the paths that read these (deleteAgentConfigRegistry's reference check and audit row, and updateAgentConfigRegistry's integrations lookup, included).",
     "import-resolver-siblings",
   ),
   ...classify(
@@ -298,8 +300,9 @@ const EXCLUDED: Classified[] = [
       "MODEL_CATALOG_TABLE",
       "LIST_FROM_PROJECTION",
       "EXECUTIONS_TABLE",
+      "INTEGRATIONS_TABLE",
     ],
-    "Sibling-module attribution: intake imports createApp/activateProjectAgents helpers, not updateApp, tag-policy enforcement, model-override validation or the list path.",
+    "Sibling-module attribution: intake imports createApp/activateProjectAgents helpers, not updateApp, updateAgentConfigRegistry's integrations lookup, tag-policy enforcement, model-override validation or the list path.",
     "intake-siblings",
   ),
   ...classify(

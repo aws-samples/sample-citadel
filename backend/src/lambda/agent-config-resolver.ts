@@ -60,6 +60,12 @@ import {
   findAgentReferrers,
 } from "../utils/agent-referrers";
 import { normaliseTags } from "../utils/tag-policy";
+import {
+  assertAddedIntegrationsAllowed,
+  declaredIntegrationsPatch,
+  readDeclaredIntegrations,
+  storedDeclaredIntegrations,
+} from "../utils/agent-declared-integrations";
 import { enforceTagPolicy } from "./tag-policy-check";
 import {
   computeTrustPath,
@@ -1562,6 +1568,28 @@ export async function updateAgentConfigRegistry(
   // record, and an admin's org must not become that record's tenant.
   const preservedOrgId = existingMeta.orgId;
 
+  // CIT-847: the integrations a save declares go into the descriptor, which
+  // registry-sync projects to the agents-table row and the brokers read. Each
+  // id the save adds must belong to the RECORD's organisation (never the
+  // config's, never the caller's); the check runs before any write or
+  // attestation work. A config that does not mention the list leaves the stored
+  // declaration alone, and so does a state-only update.
+  const declaredIntegrations =
+    input.config !== undefined
+      ? readDeclaredIntegrations(input.config)
+      : undefined;
+  let declaredPatch: Record<string, unknown> = {};
+  if (declaredIntegrations !== undefined) {
+    await assertAddedIntegrationsAllowed({
+      ids: declaredIntegrations,
+      alreadyDeclared: storedDeclaredIntegrations(storedMeta),
+      orgId: preservedOrgId,
+      table: process.env.INTEGRATIONS_TABLE,
+      docClient,
+    });
+    declaredPatch = declaredIntegrationsPatch(storedMeta, declaredIntegrations);
+  }
+
   // Desired Registry status computed up-front: the lazy trust-path attestation
   // below only fires on the APPROVED (activation) transition, and the gate
   // further down consumes the same value.
@@ -1771,6 +1799,7 @@ export async function updateAgentConfigRegistry(
   const updatedMeta = registryService.serializeCustomMetadata({
     ...storedMeta,
     ...baseMeta,
+    ...declaredPatch,
     ...(importAttestationToPersist
       ? { governanceAttestation: importAttestationToPersist }
       : {}),
