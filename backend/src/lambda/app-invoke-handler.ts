@@ -67,6 +67,7 @@ interface WorkflowItem {
   status: string;
   appId?: string;
   definition: string;
+  configuration?: string;
   version?: number;
   [key: string]: unknown;
 }
@@ -384,6 +385,12 @@ async function processAppInvoke(
     orgId: app.orgId,
     status: "pending",
     workflowVersion: workflow.version,
+    // Pin the run to the definition and configuration validated above (same
+    // two attributes as startExecution). Without them the step runner falls
+    // back to the live workflow row and an edit after the PUBLISHED check
+    // changes the nodes of an in-flight run (CIT-840).
+    workflowDefinitionSnapshot: workflow.definition,
+    workflowConfigurationSnapshot: workflow.configuration || "{}",
     currentNode: null,
     nodeResults,
     input: executionInput,

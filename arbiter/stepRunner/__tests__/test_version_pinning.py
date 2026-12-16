@@ -179,3 +179,75 @@ class TestMidRunPublishIsolation:
 
         # The workflow definition used should be V1 (the snapshot), not V2
         assert captured_workflow.get('definition') == DEFINITION_V1
+
+
+# ---------------------------------------------------------------------------
+# start_execution: the first dispatch follows the snapshot (CIT-840)
+# ---------------------------------------------------------------------------
+
+def _agent_def(root_id: str, agent_id: str) -> str:
+    return json.dumps({
+        'nodes': [{'id': root_id, 'type': 'agent', 'agentId': agent_id, 'data': {}}],
+        'edges': [],
+    })
+
+
+class TestStartExecutionFollowsSnapshot:
+    """An edit between the execution row write and the step runner's start
+    must not change the root nodes or the configuration that run first."""
+
+    def _start(self, execution_extra: dict, live_extra: dict | None = None):
+        live = {
+            'workflowId': WORKFLOW_ID, 'status': 'PUBLISHED',
+            'definition': _agent_def('live-root', 'a-live'),
+            'configuration': json.dumps({'model': 'live-model'}),
+            'timeout': 600,
+        }
+        live.update(live_extra or {})
+        execution = {
+            'executionId': EXECUTION_ID, 'workflowId': WORKFLOW_ID,
+            'orgId': 'org-1', 'status': 'pending',
+        }
+        execution.update(execution_extra)
+        workflows, executions = MagicMock(), MagicMock()
+        workflows.get_item.return_value = {'Item': live}
+        executions.get_item.return_value = {'Item': execution}
+        invoked = []
+
+        def capture(execution_id, workflow_id, node, input_data, configuration, **kwargs):
+            invoked.append((node['id'], configuration))
+
+        with patch.object(executor, '_workflows_table', workflows), \
+             patch.object(executor, '_executions_table', executions), \
+             patch.object(executor, 'events', MagicMock()), \
+             patch.object(executor, '_emit_metric') as metric, \
+             patch.object(executor, '_log_event'), \
+             patch.object(executor, 'invoke_node', side_effect=capture):
+            executor.start_execution(EXECUTION_ID, WORKFLOW_ID)
+        return invoked, executions, metric
+
+    def test_first_dispatch_uses_snapshot_root_and_configuration(self):
+        invoked, _executions, metric = self._start({
+            'workflowDefinitionSnapshot': _agent_def('snap-root', 'a-snap'),
+            'workflowConfigurationSnapshot': json.dumps({'model': 'snap-model'}),
+        })
+
+        assert [node_id for node_id, _cfg in invoked] == ['snap-root']
+        assert invoked[0][1]['model'] == 'snap-model'
+        assert not any(c.args[:1] == ('WorkflowPinFallback',) for c in metric.call_args_list)
+
+    def test_no_snapshot_falls_back_to_live_and_emits_metric(self):
+        invoked, _executions, metric = self._start({})
+
+        assert [node_id for node_id, _cfg in invoked] == ['live-root']
+        assert invoked[0][1]['model'] == 'live-model'
+        metric.assert_any_call('WorkflowPinFallback', 1, 'Count')
+
+    def test_timeout_pin_still_comes_from_the_live_row(self):
+        _invoked, executions, _metric = self._start({
+            'workflowDefinitionSnapshot': _agent_def('snap-root', 'a-snap'),
+            'workflowConfigurationSnapshot': '{}',
+        })
+
+        values = executions.update_item.call_args_list[0].kwargs['ExpressionAttributeValues']
+        assert values[':timeoutPin'] == 600
