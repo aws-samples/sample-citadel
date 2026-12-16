@@ -3401,8 +3401,22 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   FabricatorRequestResolverFunctionBCCF3ABD: [
     // CIT-801: the live-membership check reads one membership row by `sub`
     // (utils/live-authz-event.ts), via wireLiveMembershipReads in
-    // lib/live-membership.ts.
-    CIT801_MEMBERSHIP_GET_ITEM,
+    // lib/live-membership.ts. CIT-850: plus one GetItem on the projects table
+    // (assertProjectOrgAccess reads the Project a Create Worker request
+    // names; table ARN only, no index/* and no write). CDK merges the two
+    // grants into one GetItem statement, so the allowed statement lists both.
+    {
+      effect: "Allow",
+      actions: ["dynamodb:GetItem"],
+      resources: [
+        "GETATT:ProjectsTableAA0A2089:Arn",
+        CIT801_USER_ORG_MEMBERSHIP_TABLE_ARN,
+      ],
+      notActions: [],
+      notResources: [],
+      conditionKeys: [],
+      conditions: [],
+    },
     // CIT-831: the ticked integrations are checked against the caller's
     // organisation, one Query per id on IntegrationIdIndex of the integrations
     // table (referenced by its deterministic name; no table-level grant).
@@ -3436,13 +3450,16 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       conditions: [],
     },
     // CIT-801: plus the live-membership mode parameter (CDK merges it into
-    // this statement); the table read is the CIT801_MEMBERSHIP_GET_ITEM
-    // statement at the top of this array.
+    // this statement); the table read is the GetItem statement at the top of
+    // this array. CIT-850: plus the role-gate mode parameter (a platform
+    // admin is confined to its own organisation under strict), merged the
+    // same way.
     {
       effect: "Allow",
       actions: ["ssm:GetParameter"],
       resources: [
         CIT801_LIVE_MEMBERSHIP_PARAMETER_ARN,
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",
       ],

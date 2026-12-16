@@ -7,6 +7,8 @@ export interface CreateAgentRequest {
   tools?: string[];
   integrations?: string[];
   dataStores?: string[];
+  /** The Project the request is made under; the server checks it against the caller's organisation. */
+  projectId?: string;
   tags?: Record<string, string>;
 }
 

@@ -632,6 +632,9 @@ type Project {
   archetype: GovernanceArchetype
   archetypeConfidence: Float
   archetypeStatus: ProjectArchetypeStatus!
+  # The organisation the project belongs to (absent on a legacy project). The
+  # Create Worker wizard offers only the caller's organisation's projects.
+  organization: String
 }
 
 # ADR governance entity.
@@ -1508,6 +1511,10 @@ input CreateAgentRequestInput {
   integrations: [String]
   dataStores: [String]
   appId: String
+  # The Project the request is made under (CIT-850). The resolver checks it
+  # against the caller's organisation before anything is sent; the fabricator's
+  # design-assessment gate reads it. Wins over the project of `appId`.
+  projectId: String
   tags: AWSJSON
 }
 

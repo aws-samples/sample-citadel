@@ -18,6 +18,7 @@ import {
 import { normaliseTags } from "../utils/tag-policy";
 import { enforceTagPolicy } from "./tag-policy-check";
 import { ALL_ORGS } from "../utils/org-constants";
+import { assertProjectOrgAccess } from "../utils/project-org-access";
 
 const sqsClient = new SQSClient({});
 const dynamoClient = new DynamoDBClient({});
@@ -162,6 +163,12 @@ interface CreateAgentRequest {
   integrations?: string[];
   dataStores?: string[];
   appId?: string;
+  /**
+   * CIT-850: the Project the request is made under. Checked against the
+   * caller's organisation before anything is sent, then forwarded as
+   * `agent_input.projectId` for the fabricator's design-assessment gate.
+   */
+  projectId?: string | null;
   tags?: Record<string, string>;
 }
 
@@ -498,6 +505,27 @@ async function resolveSourceProjectId(
   }
 }
 
+/**
+ * The Project a Create Worker request names (CIT-850), checked against the
+ * caller's organisation BEFORE the enqueue and the status write.
+ *
+ * Unlike {@link resolveSourceProjectId}, a refusal throws: the caller named
+ * the project, so a project they may not use must fail the request, not
+ * degrade to "no project". `assertProjectOrgAccess` fails closed on an empty
+ * or non-string id, an unset PROJECTS_TABLE, a missing project and a project
+ * of another organisation, and confines a platform admin to its own
+ * organisation under the role-gate's strict mode. An absent or null id is "no
+ * project"; the gate then decides by its own mode.
+ */
+async function resolveRequestedProjectId(
+  projectId: string | null | undefined,
+  event: FabricatorRequestResolverEvent,
+): Promise<string | undefined> {
+  if (projectId === undefined || projectId === null) return undefined;
+  await assertProjectOrgAccess(projectId, event, "write");
+  return projectId;
+}
+
 async function requestAgentCreation(
   input: CreateAgentRequest,
   requestedBy: string,
@@ -505,6 +533,13 @@ async function requestAgentCreation(
   event: FabricatorRequestResolverEvent,
 ) {
   requireArchitectOrAdmin(event, "request agent creation");
+
+  // CIT-850: a project the caller names is checked first, so a refusal costs
+  // nothing and nothing is sent. It wins over the app's project below.
+  const requestedProjectId = await resolveRequestedProjectId(
+    input.projectId,
+    event,
+  );
 
   // CIT-042 tag-policy enforcement: validate tags BEFORE the SQS enqueue.
   if (input.tags !== undefined) {
@@ -547,7 +582,8 @@ ${input.taskDescription}`;
     taskDetails += `\n\nRequired Data Stores:\n${input.dataStores.map((d) => `- ${d}`).join("\n")}`;
   }
 
-  const sourceProjectId = await resolveSourceProjectId(input.appId, event);
+  const sourceProjectId =
+    requestedProjectId ?? (await resolveSourceProjectId(input.appId, event));
   await sendToFabricatorQueue(
     requestId,
     taskDetails,
