@@ -312,23 +312,52 @@ def _check_approval_gate(
     to load, fails closed: raises ``ApprovalStatusReadError`` (TRANSIENT)
     so a packaging regression can never silently bypass this gate.
     """
+    _check_record_approval(agent_record, agent_id, org_id, kind='agent')
+
+
+def _check_tool_approval_gate(
+    tool_record: dict, tool_id: str, org_id: str | None = None,
+) -> None:
+    """Dispatch-time registry approval check for a declared tool's row (CIT-837).
+
+    Same decision as :func:`_check_approval_gate`, applied to the tools table
+    row the dispatch already loaded: the row's ``registryStatus`` and
+    ``createdAt``, the governance mode and cutoff of ``org_id``. The row's
+    bindings are live as soon as a tool is edited, while the registry demotes
+    the record to DRAFT; without this check the worker handed an approved
+    agent credentials for the edited tool's new target with no re-approval, and
+    used a tool that was never approved the same way.
+
+    strict + a status other than APPROVED -> raises ``RecordNotApprovedError``
+    (APPROVAL_ABSENT). A row without ``registryStatus`` is refused unless its
+    ``createdAt`` predates the cutoff. shadow/permissive only log would-block.
+    """
+    _check_record_approval(tool_record, tool_id, org_id, kind='tool')
+
+
+def _check_record_approval(
+    record: dict, subject_id: str, org_id: str | None, *, kind: str,
+) -> None:
+    """Shared body of the agent and tool dispatch approval checks.
+    ``kind`` is ``'agent'`` or ``'tool'`` and only names the subject in the
+    log line and the error text."""
     if not _APPROVAL_GOVERNANCE_AVAILABLE:
         raise ApprovalStatusReadError(
             "approval-governance package unavailable; refusing to dispatch "
-            f"agent '{agent_id}' without a second-layer approval check."
+            f"{kind} '{subject_id}' without a second-layer approval check."
         )
 
     try:
         state = load_governance_state(org_id=org_id) if org_id else load_governance_state()
         enforcement_mode = getattr(state, 'enforcement_mode', 'strict')
         effective_at = getattr(state, 'effective_at', None)
-        resolution = resolve_record_approval(agent_record)
+        resolution = resolve_record_approval(record)
         decision = approval_decide(resolution, enforcement_mode, effective_at)
     except Exception as exc:  # noqa: BLE001 — a resolve/decide crash is a lookup failure, not a bypass
         if isinstance(exc, (RecordNotApprovedError, ApprovalStatusReadError)):
             raise
         raise ApprovalStatusReadError(
-            f"approval resolution failed for agent '{agent_id}': "
+            f"approval resolution failed for {kind} '{subject_id}': "
             f"{type(exc).__name__}: {exc}"
         ) from exc
 
@@ -336,14 +365,20 @@ def _check_approval_gate(
         print(json.dumps({
             'level': 'ERROR' if decision.refused else 'WARN',
             'component': 'WorkerWrapper',
-            'action': 'approval_dispatch_second_layer',
-            'agentId': agent_id,
+            'action': (
+                'approval_dispatch_second_layer' if kind == 'agent'
+                else 'tool_approval_dispatch'
+            ),
+            f'{kind}Id': subject_id,
             'outcome': 'refused' if decision.refused else 'would_block',
             'reason': decision.reason,
         }))
 
     if decision.refused:
-        raise RecordNotApprovedError(decision.reason)
+        raise RecordNotApprovedError(
+            decision.reason if kind == 'agent'
+            else f"tool '{subject_id}': {decision.reason}"
+        )
 
 
 def _approval_required_tools() -> list[str]:
@@ -1623,9 +1658,12 @@ def _enforce_tool_spec_gate(
     A declared tool with no config row is skipped with a WARN (a built-in
     tool has none). Spec resolution never reads the event: the spec id comes
     from the SERVER-SIDE tool config record (finding 01a1ebbc4847 site 1).
-    Layers: (1) a code-generating tool needs a stored spec id; (2) that spec
-    must be APPROVED in EXECUTION_SPECS_TABLE, which must be configured;
-    (3) the spec's org and tool must match this dispatch.
+    Layers: (0) the tool row's registry approval, by the same enforcement mode
+    and cutoff as the agent gate (CIT-837: an edited tool's bindings are live
+    on the row while its record is DRAFT again); (1) a code-generating tool
+    needs a stored spec id; (2) that spec must be APPROVED in
+    EXECUTION_SPECS_TABLE, which must be configured; (3) the spec's org and
+    tool must match this dispatch.
     """
     if not tool_ids:
         return []
@@ -1664,6 +1702,12 @@ def _enforce_tool_spec_gate(
             or (tool_cfg.get('config') or {}).get('specId')
         )
         tool_name = tool_cfg.get('name') or tool_cfg.get('toolId') or '<unknown>'
+
+        # Layer 0 (CIT-837): the row's registry approval. An edited tool's
+        # bindings are live on the row while its record is DRAFT again.
+        _check_tool_approval_gate(
+            tool_cfg, tool_cfg.get('toolId') or tool_name, org_id,
+        )
 
         # Layer 1: binding check (mirrors fabricator's validate_code_tool_binding)
         assert_tool_spec_binding(tool_cfg, stored_spec)
