@@ -9,7 +9,7 @@
 # --------------------------------------------------------------------------
 ARG TARGETARCH
 # Tag kept for readability; the digest (multi-arch index: amd64 + arm64) is what is pulled.
-FROM public.ecr.aws/lambda/python:3.15@sha256:015fe412a068eefa858c1dd84ccc5f7f380ec159cb171f9c8611314a5aa1a07a
+FROM public.ecr.aws/lambda/python:3.15@sha256:ab1884568cc15e70eff0be00016eff821bb6687db4a0c74bc1e9e345e505136c
 
 # Install system dependencies (arch-independent package names; dnf handles
 # the underlying RPM arch automatically).
