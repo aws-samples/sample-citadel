@@ -25,6 +25,9 @@ jest.mock('../../services/datastoreService', () => ({
   DataStoreCategory: {},
   DataStoreUsage: {},
 }));
+jest.mock('../../services/projectService', () => ({
+  projectService: { listProjects: jest.fn().mockResolvedValue([]) },
+}));
 jest.mock('../../services/tagPolicyService', () => ({
   tagPolicyService: { getTagPolicy: jest.fn().mockResolvedValue(null) },
 }));

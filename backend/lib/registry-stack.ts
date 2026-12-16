@@ -1005,7 +1005,13 @@ export class RegistryStack extends cdk.Stack {
           // the caller's organisation. The table belongs to BackendStack and
           // is referenced by its deterministic name, like the jobs table.
           INTEGRATIONS_TABLE: `citadel-integrations-${props.environment}`,
-          ENVIRONMENT: props.environment,
+          // CIT-850: the Project a Create Worker request names is checked
+          // against the caller's organisation (assertProjectOrgAccess, one
+          // GetItem; unset fails closed), and a platform admin is confined
+          // to its own organisation by the role gate's mode (unset: strict).
+          // roleGateModeEnvironment also sets ENVIRONMENT.
+          PROJECTS_TABLE: props.projectsTable.tableName,
+          ...roleGateModeEnvironment(props.environment),
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
@@ -1057,6 +1063,21 @@ export class RegistryStack extends cdk.Stack {
         ],
       }),
     );
+
+    // CIT-850: GetItem only, on the projects table (no index, no write).
+    fabricatorRequestResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:GetItem"],
+        resources: [props.projectsTable.tableArn],
+      }),
+    );
+    // CIT-850: read the role gate's mode parameter only.
+    grantRoleGateModeRead(fabricatorRequestResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     // Tag-policy enforcement: read-only access to the organisations table.
     props.organisationTable.grantReadData(fabricatorRequestResolverFunction);

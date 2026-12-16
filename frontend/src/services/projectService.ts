@@ -27,6 +27,8 @@ export interface Project {
   createdAt: string;
   updatedAt: string;
   owner?: string;
+  /** The organisation the project belongs to; absent on a legacy project. */
+  organization?: string;
   progress?: ProjectProgress;
   // Legacy field for backward compatibility
   lastModified?: string;
@@ -58,6 +60,7 @@ const LIST_PROJECTS = `
         createdAt
         updatedAt
         owner
+        organization
         progress {
           overall
           assessment

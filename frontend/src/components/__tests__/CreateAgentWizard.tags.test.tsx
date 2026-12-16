@@ -33,6 +33,9 @@ jest.mock('../../config/connectorRegistry', () => ({
   getConnectorDefinition: jest.fn(),
 }));
 
+jest.mock('../../services/projectService', () => ({
+  projectService: { listProjects: jest.fn().mockResolvedValue([]) },
+}));
 jest.mock('../../services/tagPolicyService', () => ({
   tagPolicyService: {
     getTagPolicy: jest.fn().mockResolvedValue({

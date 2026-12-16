@@ -8,6 +8,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '
 import { Card, CardDescription, CardHeader, CardTitle } from './ui/card';
 import { toolConfigService, ToolConfig } from '../services/toolConfigService';
 import { fabricatorService } from '../services/fabricatorService';
+import { projectService, Project } from '../services/projectService';
 import { tagPolicyService, TagPolicy } from '../services/tagPolicyService';
 import { parseTagPolicyViolation, TagViolation } from '../lib/tag-policy-errors';
 import { TagEditor } from './TagEditor';
@@ -16,7 +17,7 @@ import { toast } from 'sonner';
 import { integrationServiceBackend } from '../services/integrationServiceBackend';
 import { getConnectorDefinition } from '../config/connectorRegistry';
 import { useOrganization } from '../contexts/OrganizationContext';
-import { computeAutoSelectedResources } from './agent-wizard-utils';
+import { computeAutoSelectedResources, projectsOfOrganization } from './agent-wizard-utils';
 import { isDeclarable, isCapabilityBrokerIntegration } from './agent-integrations-utils';
 import './CreateAgentWizard.css';
 
@@ -60,8 +61,12 @@ interface CreateAgentWizardProps {
 type Step = 'details' | 'tools' | 'integrations' | 'datastores' | 'review';
 
 export function CreateAgentWizard({ onBack, onComplete, onRequestSubmitted }: CreateAgentWizardProps) {
-  const { selectedOrganization } = useOrganization();
+  const { selectedOrganization, currentUser, organizationClaim } = useOrganization();
   const orgId = selectedOrganization || 'default';
+  // The organisation the server confines the caller to: a platform admin's
+  // token claim (null: none), otherwise the profile's. Not the admin's
+  // organisation filter (selectedOrganization), which is client-side only.
+  const ownOrganization = organizationClaim !== undefined ? organizationClaim : currentUser?.organization;
   const [currentStep, setCurrentStep] = useState<Step>('details');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -73,6 +78,7 @@ export function CreateAgentWizard({ onBack, onComplete, onRequestSubmitted }: Cr
   const [selectedTools, setSelectedTools] = useState<string[]>([]);
   const [selectedIntegrations, setSelectedIntegrations] = useState<string[]>([]);
   const [selectedDataStores, setSelectedDataStores] = useState<string[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState('');
 
   // Tag state
   const [tagPolicy, setTagPolicy] = useState<TagPolicy | null>(null);
@@ -83,11 +89,34 @@ export function CreateAgentWizard({ onBack, onComplete, onRequestSubmitted }: Cr
   const [availableTools, setAvailableTools] = useState<ToolConfig[]>([]);
   const [availableIntegrations, setAvailableIntegrations] = useState<any[]>([]);
   const [availableDataStores, setAvailableDataStores] = useState<DataStore[]>([]);
+  const [allProjects, setAllProjects] = useState<Project[]>([]);
+  const [projectsFailed, setProjectsFailed] = useState(false);
+  const availableProjects = projectsOfOrganization(allProjects, ownOrganization);
 
   useEffect(() => {
     loadOptions(orgId);
     tagPolicyService.getTagPolicy(orgId).then(setTagPolicy).catch(() => {});
   }, [orgId]);
+
+  // The project is optional here and the resolver checks it, so a failed list
+  // never blocks the wizard: it is reported next to the field.
+  useEffect(() => {
+    let cancelled = false;
+    projectService
+      .listProjects()
+      .then((projects) => {
+        if (cancelled) return;
+        setAllProjects(projects);
+        setProjectsFailed(false);
+      })
+      .catch((err) => {
+        console.error('Failed to load projects:', err);
+        if (!cancelled) setProjectsFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const loadOptions = async (currentOrgId: string) => {
     try {
@@ -174,6 +203,7 @@ export function CreateAgentWizard({ onBack, onComplete, onRequestSubmitted }: Cr
         tools: selectedTools,
         integrations: selectedIntegrations,
         dataStores: selectedDataStores,
+        projectId: selectedProjectId || undefined,
         tags: Object.keys(tags).length > 0 ? tags : undefined,
       });
 
@@ -346,6 +376,31 @@ export function CreateAgentWizard({ onBack, onComplete, onRequestSubmitted }: Cr
               />
               <p className="form-hint">
                 Be specific about the agent's purpose, expected inputs, outputs, and any special requirements.
+              </p>
+            </div>
+
+            <div className="form-group">
+              <label className="form-label" htmlFor="agent-project">Project</label>
+              <select
+                id="agent-project"
+                value={selectedProjectId}
+                onChange={(e) => setSelectedProjectId(e.target.value)}
+                className="w-full rounded-md border px-3 py-2 text-sm bg-accent border-border text-foreground"
+              >
+                <option value="">No project</option>
+                {availableProjects.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+              {projectsFailed && (
+                <p className="form-hint" role="alert">
+                  Your projects could not be loaded. You can still create the agent without choosing one.
+                </p>
+              )}
+              <p className="form-hint">
+                Under strict governance the Fabricator only builds an agent for a project whose design
+                assessment is complete. Open the project and use "Complete design assessment" in its
+                Design assessment strip (architect, project manager or admin).
               </p>
             </div>
 
