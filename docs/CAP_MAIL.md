@@ -45,7 +45,7 @@ Each refusal happens before the next step, and steps 0 to 4 make no SES call (th
 
 ## Caps
 
-The framework applies the caps per integration: 10 messages a minute and 200 a day (`MAIL_LIMITS`), and each message has at most 5 recipients, so one integration sends at most 1000 recipient addresses a day. The request body is limited to 128 KiB. A call over either cap is answered 429 `rate_limited` or `daily_cap` with no SES call. A bounce alarm watches the SES bounce rate (below).
+The framework applies the caps per integration: 10 messages a minute and 200 a day (`MAIL_LIMITS`), and each message has at most 5 recipients, so one integration sends at most 1000 recipient addresses a day. One agent is held to half of each cap, 5 messages a minute and 100 a day (at most 500 recipient addresses a day), with one counter across all its integrations of this broker; an integration with one agent can therefore use only that half, and one agent cannot use up the day cap of an integration that other agents share. A call signed by the integration's own role names no agent and gets the whole cap. A call over an agent's half is answered 429 `rate_limited` or `daily_cap` with the ledger reason `agent_rate_limited` or `agent_daily_cap`. The request body is limited to 128 KiB. A call over either cap is answered 429 `rate_limited` or `daily_cap` with no SES call. A bounce alarm watches the SES bounce rate (below).
 
 ## The bounce alarm
 

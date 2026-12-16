@@ -302,6 +302,21 @@ mutation {
 
 Who may do this: a signed-in architect of the organisation (the `registry:create` and `registry:update` permissions), or a platform admin for their own organisation. The `org-admin` role alone does not hold them. See [POLICY_MANAGER.md](POLICY_MANAGER.md#integration-roles-for-capability-brokers-cit-782).
 
+**Caps of a broker integration and what one agent can use:** each broker has fixed per-integration caps, set in its code and not changeable from an integration row, a parameter or a page. An agent's calls are also held to half of them, so an integration with one agent gives that agent at most the figures in the last two columns, and the other half stays free for other agents of the integration. This keeps one agent from using up a day cap that other agents share.
+
+| Broker | Integration cap (a minute, a day) | One agent: half (a minute, a day) | Also |
+| --- | --- | --- | --- |
+| `cap-docparse` | 20, 1000 | 10, 500 | Textract: 200 pages a day per integration, not divided by agent |
+| `cap-http` | 60, 5000 | 30, 2500 | |
+| `cap-mail` | 10, 200 | 5, 100 | 5 recipients a message: at most 500 recipients a day for one agent |
+| `cap-mcp` | 30, 2000 | 15, 1000 | up to 4 requests to the server a call: at most 4000 a day for one agent |
+
+- The share is half of each cap, rounded down, and at least 1. A call over the share is answered 429 `rate_limited` (minute) or `daily_cap` (day) and its ledger row has the reason `agent_rate_limited` or `agent_daily_cap`; the integration's own counters are not touched by that call.
+- An agent has one counter per capability, not per integration. An agent that declares several integrations of one broker stays under one half in total.
+- A call signed by the integration's own role (`citadel-int-<integrationId>`) names no agent and gets the whole integration cap.
+- The integration cap still bounds all the agents of an integration together. Nothing bounds the sum over the integrations of an organisation: each integration has its own counters.
+- Where it is stated per broker: [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md#capability-brokers) (framework step 3), [CAP_MAIL.md](CAP_MAIL.md), [DOCUMENT_BROKER.md](DOCUMENT_BROKER.md).
+
 **Mail broker:** an integration whose Lambda Function ARN names `citadel-cap-mail-<environment>` carries `config.allowedRecipientDomains`, the exact domains its agents may send mail to. Without it no recipient is allowed. See [CAP_MAIL.md](CAP_MAIL.md).
 
 **HTTP broker:** an integration whose Lambda Function ARN names `citadel-cap-http-<environment>` also carries `config.endpoints`, the list of HTTPS APIs its agents may call: a base URL, the allowed methods and, optionally, the Secrets Manager secret that holds the credential. The secret must be named `/citadel/integrations/<orgId>/cap-http/<name>` and hold `{"value": "<header value>"}`. The agent names an endpoint and a path, never a URL, and the broker refuses private, metadata and redirected targets. The format and every check are in [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md#the-http-broker-cap-http-cit-785).

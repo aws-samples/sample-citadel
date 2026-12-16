@@ -38,7 +38,7 @@ Steps 1 and 2 touch nothing. Step 3 reads only the platform's own data store tab
 
 | Limit                                                                           | Value                                     | When it is exceeded                         |
 | ------------------------------------------------------------------------------- | ----------------------------------------- | ------------------------------------------- |
-| Calls per integration (one agent: half of this, CIT-826)                        | 20 a minute, 1000 a day                   | 429 `rate_limited`, `daily_cap` (framework) |
+| Calls per integration (one agent: half of this, 10 a minute and 500 a day, CIT-826) | 20 a minute, 1000 a day                | 429 `rate_limited`, `daily_cap` (framework) |
 | Object size                                                                     | 4 MiB                                     | 413 `object_too_large`                      |
 | Sheets                                                                          | 20                                        | 422 `too_many_sheets`                       |
 | Rows (all sheets together; empty rows between data count, trailing ones do not) | 5000                                      | 422 `too_many_rows`                         |
@@ -46,7 +46,7 @@ Steps 1 and 2 touch nothing. Step 3 reads only the platform's own data store tab
 | PDF pages                                                                       | 25                                        | 422 `too_many_pages`                        |
 | Text returned                                                                   | 500,000 characters; a cell is cut at 2000 | 422 `output_too_large`                      |
 | Parser time                                                                     | 20 s (Lambda timeout 25 s)                | 504 `parse_timeout`                         |
-| Textract pages per integration and UTC day                                      | 200                                       | 429 `textract_daily_cap`                    |
+| Textract pages per integration and UTC day (not divided by agent)               | 200                                       | 429 `textract_daily_cap`                    |
 | Textract time                                                                   | 15 s                                      | 504 `ocr_timeout`                           |
 
 A document over a limit is refused whole, not truncated (only the text of a single cell is cut). The limits the broker sends are lowered, never raised, by the hard limits in the parser; a test pins the two sets to the same figures. An archive that does not open is 422 `unreadable`; an answer of the parser that has the wrong shape is 502 `parse_failed`. Neither carries text from the document or from an exception.
