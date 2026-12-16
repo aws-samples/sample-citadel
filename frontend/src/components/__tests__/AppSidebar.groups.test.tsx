@@ -2,7 +2,7 @@
  * Console navigation in groups (CIT-810, decision D6, option A).
  *
  * Agentic Studio holds everything for building, Operations holds Observability,
- * Governance and Approvals, Admin holds Team. Dashboard and Intake Requests stay
+ * Cost, Governance and Approvals, Admin holds Team. Dashboard and Intake Requests stay
  * above the groups. Navigation is not access control: these tests pin that every
  * role sees exactly the items it saw before the grouping and that no URL moved.
  */
@@ -56,7 +56,7 @@ jest.mock('../../contexts/OrganizationContext', () => ({
   }),
 }));
 
-// The thirteen routes, written out, so a URL that moves fails here.
+// The fourteen routes, written out, so a URL that moves fails here.
 const ALL_PATHS = [
   '/dashboard',
   '/intake-requests',
@@ -66,6 +66,7 @@ const ALL_PATHS = [
   '/tools',
   '/model-config',
   '/observability',
+  '/cost',
   '/governance',
   '/integrations',
   '/data-stores',
@@ -132,9 +133,9 @@ describe('the owner’s three groups and their members', () => {
     ]);
   });
 
-  it('puts Observability, Governance and Approvals in Operations', () => {
+  it('puts Observability, Cost, Governance and Approvals in Operations, Cost directly after Observability', () => {
     const ops = navigationGroups.find((g) => g.label === 'Operations');
-    expect(ops?.items.map((i) => i.label)).toEqual(['Observability', 'Governance', 'Approvals']);
+    expect(ops?.items.map((i) => i.label)).toEqual(['Observability', 'Cost', 'Governance', 'Approvals']);
   });
 
   it('puts Team in Admin and drops the Settings entry that did nothing', () => {
@@ -148,9 +149,9 @@ describe('the owner’s three groups and their members', () => {
     expect(topNavigationItems.map((i) => i.label)).toEqual(['Dashboard', 'Intake Requests']);
   });
 
-  it('lists every one of the thirteen items exactly once, and navigationItems is the same list flattened', () => {
+  it('lists every one of the fourteen items exactly once, and navigationItems is the same list flattened', () => {
     const ids = [...topNavigationItems, ...navigationGroups.flatMap((g) => g.items)].map((i) => i.id);
-    expect(new Set(ids).size).toBe(13);
+    expect(new Set(ids).size).toBe(14);
     expect(navigationItems.map((i) => i.id)).toEqual(ids);
   });
 
@@ -169,6 +170,22 @@ describe('what each role sees is what it saw before the grouping', () => {
     mockRole = role;
     renderSidebar();
     expect([...linkHrefs()].sort()).toEqual([...VISIBLE_BEFORE[role]].sort());
+  });
+
+  it.each<Role>(['admin', 'org-admin', 'developer', 'loading'])('%s has a Cost link at /cost under Operations, reachable by keyboard', (role) => {
+    mockRole = role;
+    renderSidebar();
+    const ops = screen.getByRole('group', { name: 'Operations' });
+    const link = within(ops).getByRole('link', { name: 'Cost' });
+    expect(link).toHaveAttribute('href', '/cost');
+    expect(link).not.toHaveAttribute('tabindex', '-1');
+  });
+
+  it('puts no role flag on Cost: every role that saw the cost row on the dashboard sees the page', () => {
+    const cost = navigationItems.find((i) => i.id === 'cost');
+    expect(cost).toBeDefined();
+    expect(!!cost?.adminOnly).toBe(false);
+    expect(!!cost?.platformOnly).toBe(false);
   });
 
   it('leaves an item a role may not see out of the DOM, not hidden by CSS', () => {
@@ -310,7 +327,7 @@ describe('landmarks, labels and expanded state', () => {
       await user.tab();
       const el = document.activeElement as HTMLElement;
       if (el.closest('nav')) seen.push(el.getAttribute('href') ?? `group:${el.textContent}`);
-      if (seen.length === 13 + 3) break;
+      if (seen.length === 14 + 3) break;
     }
     expect(seen).toEqual([
       '/dashboard',
@@ -325,6 +342,7 @@ describe('landmarks, labels and expanded state', () => {
       '/integrations',
       'group:Operations',
       '/observability',
+      '/cost',
       '/governance',
       '/approvals',
       'group:Admin',
@@ -397,7 +415,7 @@ describe('items are links', () => {
 describe('icon rail', () => {
   it('shows every item and no tab stop on a group label when the sidebar is collapsed to icons', () => {
     renderSidebar({}, false);
-    expect(linkHrefs()).toHaveLength(13);
+    expect(linkHrefs()).toHaveLength(14);
     for (const label of ['Agentic Studio', 'Operations', 'Admin']) {
       expect(screen.queryByRole('button', { name: label })).not.toBeInTheDocument();
       expect(screen.getByRole('group', { name: label })).toBeInTheDocument();
@@ -468,7 +486,7 @@ describe('motion and small screens', () => {
       for (const label of ['Agentic Studio', 'Operations', 'Admin']) {
         expect(within(nav).getByRole('button', { name: label })).toBeInTheDocument();
       }
-      expect(within(nav).getAllByRole('link')).toHaveLength(13);
+      expect(within(nav).getAllByRole('link')).toHaveLength(14);
       // Escape closes the sheet and focus goes back to the control that opened it
       await user.keyboard('{Escape}');
       await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());

@@ -19,6 +19,7 @@ import {
   SlidersHorizontal,
   Waypoints,
   ClipboardCheck,
+  CircleDollarSign,
 } from 'lucide-react';
 
 export interface NavigationItem {
@@ -45,7 +46,7 @@ export const topNavigationItems: NavigationItem[] = [
 /**
  * The console navigation in three groups (CIT-810, decision D6, option A).
  * Agentic Studio holds everything for building, Operations holds what runs and
- * is governed, Admin holds Team. The order inside a group is the order drawn.
+ * is governed (Observability, Cost, Governance, Approvals; Cost since CIT-845), Admin holds Team. The order inside a group is the order drawn.
  *
  * Navigation is not access control: an item's visibility flags below are the
  * ones it had before the grouping, the routes are unchanged, and the route
@@ -70,6 +71,7 @@ export const navigationGroups: NavigationGroup[] = [
     label: 'Operations',
     items: [
       { id: 'observability', label: 'Observability', icon: Waypoints },
+      { id: 'cost', label: 'Cost', icon: CircleDollarSign },
       { id: 'governance', label: 'Governance', icon: Shield },
       { id: 'approvals', label: 'Approvals', icon: ClipboardCheck, adminOnly: true },
     ],

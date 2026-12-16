@@ -103,11 +103,10 @@ jest.mock('../../services/appApiService', () => ({
   },
 }));
 
-// ── Mock costService as unconfigured — the cost row (4th lazy section)
-// renders null once it resolves isAvailable()=false, so it doesn't
-// interfere with the pre-existing chart-row assertions below. Dedicated
-// coverage for the configured/data states lives in
-// pages/dashboard/__tests__/CostChartRow.test.tsx.
+// ── Mock costService as unconfigured — the cost views live on the Cost page
+// (CIT-845); the dashboard only keeps a link, which renders null when the
+// cost API is unconfigured. Coverage for the data states is in
+// pages/__tests__/Cost.test.tsx.
 jest.mock('../../services/costService', () => ({
   costService: {
     isAvailable: jest.fn().mockReturnValue(false),
@@ -222,15 +221,15 @@ describe('Dashboard lazy loading', () => {
   // Requirement 15.7: Uses IntersectionObserver
   test('creates IntersectionObserver instances for lazy sections', () => {
     render(<Dashboard />);
-    // 4 lazy sections (chart rows 2-4 + cost row) = 4 IO instances
-    expect(ioInstances.length).toBe(4);
+    // 3 lazy sections (chart rows 2-4; the cost views moved to the Cost page) = 3 IO instances
+    expect(ioInstances.length).toBe(3);
   });
 
   // Requirement 15.8: No layout shift — skeleton and chart wrapped in same container
   test('lazy sections are wrapped in consistent container divs', () => {
     render(<Dashboard />);
     const lazySections = screen.getAllByTestId('lazy-load-section');
-    expect(lazySections.length).toBe(4);
+    expect(lazySections.length).toBe(3);
     // Each lazy section wraps either skeleton or content in the same div
     lazySections.forEach((section) => {
       expect(section.tagName).toBe('DIV');
@@ -274,15 +273,14 @@ describe('Dashboard lazy loading', () => {
   // Verify ErrorBoundary wraps lazy sections (structural check)
   test('lazy sections are wrapped in ErrorBoundary', () => {
     // ErrorBoundary renders children directly when no error — so we verify
-    // the structure by checking that all 4 lazy sections render without error
+    // the structure by checking that all 3 lazy sections render without error
     render(<Dashboard />);
     const lazySections = screen.getAllByTestId('lazy-load-section');
-    expect(lazySections.length).toBe(4);
+    expect(lazySections.length).toBe(3);
     // Trigger all intersections — no errors thrown
     triggerIntersection(0);
     triggerIntersection(1);
     triggerIntersection(2);
-    triggerIntersection(3);
     expect(screen.getByTestId('chart-row-2')).toBeTruthy();
     expect(screen.getByTestId('chart-row-3')).toBeTruthy();
     expect(screen.getByTestId('chart-row-4')).toBeTruthy();
