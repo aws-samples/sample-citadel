@@ -54,6 +54,12 @@ import type {
   EvaluatorDimensionScore,
 } from "./eval-evaluator-registry";
 import { validateExternalScoreVector } from "./eval-external-evaluator";
+import {
+  parsePublicHttpsUrl,
+  safeFetch,
+  type DnsLookupFn,
+  type SafeFetchTransport,
+} from "../../utils/url-safety";
 
 const DEFAULT_REGION = process.env.AWS_REGION || "ap-southeast-2";
 
@@ -74,9 +80,15 @@ export interface CreateExternalEvaluatorOptions {
    * production path builds a LambdaClient lazily). Only consulted for
    * protocol LAMBDA_INVOKE. */
   lambdaSender?: CommandSender;
-  /** Injectable fetch (tests inject a fake). Only consulted for protocol
-   * HTTP_ENDPOINT; defaults to the current global fetch. */
+  /** Test seam replacing the whole HTTP call. Only consulted for protocol
+   * HTTP_ENDPOINT. When omitted (production) the request goes through
+   * safeFetch: https only, public addresses only, DNS-pinned, no redirects
+   * (CIT-860). */
   fetchFn?: typeof fetch;
+  /** Injectable DNS lookup for the default guarded fetch (test seam). */
+  dnsLookup?: DnsLookupFn;
+  /** Transport injected into the default safeFetch (test seam). */
+  transport?: SafeFetchTransport;
   /** Invoke-side secret resolver turning `auth.secretRef` into its raw
    * value (Secrets Manager GetSecretValue) — same contract as
    * HttpEndpointAdapterDeps.resolveSecret. Omitted ⇒ no auth header is
@@ -136,6 +148,7 @@ export function createExternalEvaluator(
                 request,
                 options.fetchFn,
                 options.resolveSecret,
+                { lookup: options.dnsLookup, transport: options.transport },
               );
       } catch (err) {
         console.error(
@@ -220,11 +233,13 @@ async function invokeHttp(
   request: ExternalEvaluatorRequest,
   fetchFn: typeof fetch | undefined,
   resolveSecret: ((secretRef: string) => Promise<string>) | undefined,
+  guard: { lookup?: DnsLookupFn; transport?: SafeFetchTransport } = {},
 ): Promise<string> {
-  const doFetch =
-    fetchFn ??
-    ((input: RequestInfo | URL, init?: RequestInit) =>
-      globalThis.fetch(input, init));
+  // The target is registered by an organisation: refuse a target that is not a
+  // public https URL before the secret is read. The DNS answers are judged in
+  // safeFetch, before any socket opens (CIT-860).
+  if (!fetchFn) parsePublicHttpsUrl(invocation.target);
+
   const body = JSON.stringify(request);
   const headers: Record<string, string> = {
     "content-type": "application/json",
@@ -242,10 +257,12 @@ async function invokeHttp(
     }
   }
 
-  const response = await doFetch(invocation.target, {
-    method: "POST",
-    headers,
-    body,
-  });
+  const init = { method: "POST", headers, body };
+  const response = fetchFn
+    ? await fetchFn(invocation.target, init)
+    : await safeFetch(invocation.target, init, {
+        lookup: guard.lookup,
+        transport: guard.transport,
+      });
   return response.text();
 }

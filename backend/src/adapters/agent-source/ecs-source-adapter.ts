@@ -13,7 +13,7 @@
  * Reachability of PRIVATE endpoints (VPC-internal ALBs) is a separate concern
  * (US-IMP-017) — healthCheck here only does a best-effort public HTTP probe.
  *
- * The ECS + ELBv2 SDK clients and global fetch are injected for testability,
+ * The ECS + ELBv2 SDK clients and the probe are injected for testability,
  * mirroring LambdaInvokeAdapter (control sender) and HttpEndpointAdapter
  * (fetch). A cross-account `credentialProvider` (assumed READ-ONLY discovery
  * role) is threaded into both SDK clients so describe runs in the target
@@ -60,6 +60,8 @@ import type {
   CommandSender,
 } from "./invoke-support";
 import { NotImplementedError } from "./not-implemented";
+import { resolveProbeFetch, type ProbeFetchFn } from "./guarded-probe-fetch";
+import type { DnsLookupFn, SafeFetchTransport } from "../../utils/url-safety";
 
 const DEFAULT_REGION = process.env.AWS_REGION || "ap-southeast-2";
 
@@ -79,15 +81,23 @@ interface EcsDiscoverScope {
 
 /**
  * Injectable dependencies. All optional: production omits them (real clients +
- * global fetch); tests inject `{ ecsSender, elbSender, fetchFn }` doubles.
+ * the guarded safeFetch probe); tests inject `{ ecsSender, elbSender, fetchFn }` doubles.
  */
 export interface EcsSourceAdapterDeps {
   /** ECS control sender; tests inject a fake, production builds an ECSClient. */
   ecsSender?: CommandSender;
   /** ELBv2 control sender; tests inject a fake, production builds the client. */
   elbSender?: CommandSender;
-  /** Reachability probe; defaults to late-bound global fetch (test stub honoured). */
-  fetchFn?: typeof fetch;
+  /**
+   * Reachability probe. Test seam only: when omitted the probe goes through
+   * safeFetch (https only, public addresses only, DNS-pinned, no redirects), see
+   * guarded-probe-fetch.ts (CIT-860).
+   */
+  fetchFn?: ProbeFetchFn;
+  /** Injectable DNS lookup for the default guarded probe (test seam). */
+  dnsLookup?: DnsLookupFn;
+  /** Transport injected into the default guarded probe (test seam). */
+  transport?: SafeFetchTransport;
   defaultRegion?: string;
   defaultAccount?: string;
   /**
@@ -107,12 +117,10 @@ export class EcsSourceAdapter implements AgentSourceAdapter {
    */
   public readonly protocol: AgentInvocationProtocol = "HTTP_ENDPOINT";
 
-  private readonly fetchFn: typeof fetch;
+  private readonly fetchFn: ProbeFetchFn;
 
   constructor(private readonly deps: EcsSourceAdapterDeps = {}) {
-    // Late-bind to the current global fetch so test stubs are honoured.
-    this.fetchFn =
-      deps.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
+    this.fetchFn = resolveProbeFetch(deps);
   }
 
   /**
