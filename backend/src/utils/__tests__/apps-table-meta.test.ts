@@ -17,6 +17,7 @@ import {
   upsertAppMeta,
   updateAppMetaFields,
   demoteAppMetaStatus,
+  setAppMetaStatusUnlessPublished,
   deleteAppMeta,
   APP_META_SORT_VALUE,
   AppMetaRow,
@@ -356,6 +357,103 @@ describe("apps-table-meta helpers", () => {
       expect(ok).toBe(false);
       expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
     });
+  });
+
+  // ── setAppMetaStatusUnlessPublished (CIT-865) ───────────────────────
+
+  describe("setAppMetaStatusUnlessPublished", () => {
+    it("writes the given status only to an existing row that is not PUBLISHED", async () => {
+      ddbMock.on(UpdateCommand).resolves({});
+
+      const result = await setAppMetaStatusUnlessPublished(
+        TABLE,
+        "app-1",
+        "APPROVED",
+        "2026-12-17T00:00:00Z",
+      );
+
+      expect(result).toBe("written");
+      const input = ddbMock.commandCalls(UpdateCommand)[0].args[0].input;
+      expect(input.Key).toEqual({ appId: "app-1" });
+      expect(input.UpdateExpression).toBe(
+        "SET #status = :status, updatedAt = :now",
+      );
+      expect(input.ConditionExpression).toBe(
+        "attribute_exists(appId) AND (attribute_not_exists(#status) OR #status <> :published)",
+      );
+      expect(input.ExpressionAttributeValues).toEqual({
+        ":status": "APPROVED",
+        ":published": "PUBLISHED",
+        ":now": "2026-12-17T00:00:00Z",
+      });
+    });
+
+    it("sends the same condition as demoteAppMetaStatus", async () => {
+      ddbMock.on(UpdateCommand).resolves({});
+
+      await demoteAppMetaStatus(TABLE, "app-1", "2026-12-17T00:00:00Z");
+      await setAppMetaStatusUnlessPublished(
+        TABLE,
+        "app-1",
+        "DRAFT",
+        "2026-12-17T00:00:00Z",
+      );
+
+      const [demote, set] = ddbMock
+        .commandCalls(UpdateCommand)
+        .map((c) => c.args[0].input.ConditionExpression);
+      expect(set).toBe(demote);
+    });
+
+    it("returns 'refused' without a warning when the condition refuses (PUBLISHED or absent row)", async () => {
+      const refused = Object.assign(new Error("conditional"), {
+        name: "ConditionalCheckFailedException",
+      });
+      ddbMock.on(UpdateCommand).rejects(refused);
+
+      const result = await setAppMetaStatusUnlessPublished(
+        TABLE,
+        "app-1",
+        "DRAFT",
+        "2026-12-17T00:00:00Z",
+      );
+
+      expect(result).toBe("refused");
+      expect(console.warn).not.toHaveBeenCalled();
+    });
+
+    it("returns 'failed' and warns on any other failure, never throws", async () => {
+      ddbMock.on(UpdateCommand).rejects(new Error("throttled"));
+
+      const result = await setAppMetaStatusUnlessPublished(
+        TABLE,
+        "app-1",
+        "DRAFT",
+        "2026-12-17T00:00:00Z",
+      );
+
+      expect(result).toBe("failed");
+      expect(console.warn).toHaveBeenCalled();
+    });
+
+    it.each([
+      ["tableName", "", "app-1", "DRAFT"],
+      ["appId", TABLE, "", "DRAFT"],
+      ["status", TABLE, "app-1", ""],
+    ])(
+      "makes no SDK call when %s is missing",
+      async (_n, table, appId, status) => {
+        const result = await setAppMetaStatusUnlessPublished(
+          table,
+          appId,
+          status,
+          "2026-12-17T00:00:00Z",
+        );
+
+        expect(result).toBe("failed");
+        expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+      },
+    );
   });
 
   // ── sortId data-attribute sentinel ──────────────────────────────────

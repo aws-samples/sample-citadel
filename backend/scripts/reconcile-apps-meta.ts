@@ -36,6 +36,14 @@
  *     4. prints the planned write set (appId + orgId) BEFORE any write, in
  *        both --dry-run and --apply.
  *
+ * Status rule (CIT-865): the registry record's status is the source for
+ * every status except PUBLISHED, which lives on the `#META` row alone (an
+ * edit does not unpublish an app). The projection takes the registry status
+ * unless the manifest says PUBLISHED; a row that is PUBLISHED is never status
+ * drift; and the status of a row is written with a condition that refuses a
+ * PUBLISHED row (`setAppMetaStatusUnlessPublished`), so a row that went
+ * PUBLISHED between the read and the write is left alone.
+ *
  * Repair policy:
  *   - --dry-run (default) : log every drift line, the planned writes and a
  *                           summary; no writes.
@@ -86,6 +94,7 @@ import {
   AppMetaRow,
   upsertAppMeta,
   updateAppMetaFields,
+  setAppMetaStatusUnlessPublished,
   APP_META_SORT_VALUE,
 } from "../src/utils/apps-table-meta";
 
@@ -111,6 +120,12 @@ const DRIFT_FIELDS = ["name", "status", "orgId", "version"] as const;
 export type DriftField = (typeof DRIFT_FIELDS)[number];
 
 /**
+ * The one status the registry does not hold: PUBLISHED lives on the `#META`
+ * row alone, and nothing here unpublishes an app.
+ */
+const PUBLISHED_STATUS = "PUBLISHED";
+
+/**
  * Returns true when two values are equivalent for drift purposes. Numbers
  * are coerced (DDB DocumentClient returns JS numbers; the projection is
  * always a JS number) and null/undefined are normalised to '' so a missing
@@ -121,6 +136,26 @@ function fieldsEqual(_field: DriftField, a: unknown, b: unknown): boolean {
     return Number(a) === Number(b);
   }
   return (a ?? "") === (b ?? "");
+}
+
+/**
+ * The comparison fields on which the row differs from the projection, in
+ * DRIFT_FIELDS order. A PUBLISHED row is never status drift (CIT-865): the
+ * registry cannot say PUBLISHED, so its status would always differ, and
+ * rewriting it would unpublish the app.
+ */
+function differingFields(
+  projection: AppMetaRow,
+  metaRow: Partial<AppMetaRow>,
+): DriftField[] {
+  const out: DriftField[] = [];
+  for (const field of DRIFT_FIELDS) {
+    if (field === "status" && metaRow.status === PUBLISHED_STATUS) continue;
+    const a = (projection as unknown as Record<string, unknown>)[field];
+    const b = (metaRow as unknown as Record<string, unknown>)[field];
+    if (!fieldsEqual(field, a, b)) out.push(field);
+  }
+  return out;
 }
 
 /**
@@ -148,15 +183,12 @@ export function classifyDrift(
     return registryRefused ? "refused" : "orphan";
   if (!haveProjection && !haveMeta) return "in-sync"; // no-op pathological case
 
-  const proj = projection as AppMetaRow;
-  const row = metaRow as Partial<AppMetaRow>;
-
-  for (const field of DRIFT_FIELDS) {
-    const a = (proj as unknown as Record<string, unknown>)[field];
-    const b = (row as unknown as Record<string, unknown>)[field];
-    if (!fieldsEqual(field, a, b)) return "stale";
-  }
-  return "in-sync";
+  return differingFields(
+    projection as AppMetaRow,
+    metaRow as Partial<AppMetaRow>,
+  ).length > 0
+    ? "stale"
+    : "in-sync";
 }
 
 /**
@@ -168,12 +200,7 @@ export function firstDifferingField(
   projection: AppMetaRow,
   metaRow: Partial<AppMetaRow>,
 ): DriftField | null {
-  for (const field of DRIFT_FIELDS) {
-    const a = (projection as unknown as Record<string, unknown>)[field];
-    const b = (metaRow as unknown as Record<string, unknown>)[field];
-    if (!fieldsEqual(field, a, b)) return field;
-  }
-  return null;
+  return differingFields(projection, metaRow)[0] ?? null;
 }
 
 /** Fields `updateAppMetaFields` can write that are also comparison fields. */
@@ -192,10 +219,8 @@ export function staleFieldUpdates(
   metaRow: Partial<AppMetaRow>,
 ): StaleFieldUpdates {
   const updates: Record<string, unknown> = {};
-  for (const field of DRIFT_FIELDS) {
-    const a = (projection as unknown as Record<string, unknown>)[field];
-    const b = (metaRow as unknown as Record<string, unknown>)[field];
-    if (!fieldsEqual(field, a, b)) updates[field] = a;
+  for (const field of differingFields(projection, metaRow)) {
+    updates[field] = (projection as unknown as Record<string, unknown>)[field];
   }
   return updates as StaleFieldUpdates;
 }
@@ -241,9 +266,11 @@ function extractHumanDescription(raw: string | null | undefined): string {
  *   - orgId        : descriptor.orgId (server-stamped; NEVER manifest) → ''
  *   - name         : record.name
  *   - description  : extractHumanDescription(record.description)
- *   - status       : manifest.status → record.status → 'DRAFT'
- *                    (manifest mirrors the user-facing status incl. PUBLISHED;
- *                    record.status is the underlying Registry SDK enum)
+ *   - status       : 'PUBLISHED' when manifest.status says so, else
+ *                    record.status → 'DRAFT'. The registry holds every status
+ *                    but PUBLISHED; the manifest's own status goes stale (a
+ *                    decision never writes it), so it is not read for the
+ *                    others (CIT-865).
  *   - workflowIds  : always [] (the #META row owns the list; the manifest
  *                    mirror is never read, and is not a drift field)
  *   - routingConfig: serialised JSON of manifest.routingConfig (or empty)
@@ -295,7 +322,10 @@ export function projectRegistryRecordToMeta(
   // top-level descriptor fields only. `manifest` is importer-supplied for
   // imported agents and must never decide org or owner.
   const orgId = readServerString(descriptor.orgId);
-  const status = String(manifest.status ?? record.status ?? "DRAFT");
+  const status =
+    manifest.status === PUBLISHED_STATUS
+      ? PUBLISHED_STATUS
+      : String(record.status ?? "DRAFT");
   const createdBy = readServerString(descriptor.createdBy);
 
   const version =
@@ -751,11 +781,35 @@ async function reconcileFromRegistry(
     }
   }
   for (const { appId, updates } of plannedRepairs) {
-    const ok = await updateAppMetaFields(tableName, appId, updates);
-    if (ok) {
-      summary.fixed++;
-    } else {
+    // The status goes through the conditional write, which refuses a row that
+    // is PUBLISHED by now; the other fields are plain updates.
+    const { status, ...otherFields } = updates;
+    const fieldsOk =
+      Object.keys(otherFields).length === 0 ||
+      (await updateAppMetaFields(tableName, appId, otherFields));
+    const statusResult =
+      status === undefined
+        ? "written"
+        : await setAppMetaStatusUnlessPublished(
+            tableName,
+            appId,
+            status,
+            new Date().toISOString(),
+          );
+    if (statusResult === "refused") {
+      // The row became PUBLISHED after it was read. Not an error.
+      log(
+        "info",
+        `[agent] appId=${appId} status repair refused (row is PUBLISHED or gone)`,
+      );
+    }
+    if (!fieldsOk || statusResult === "failed") {
       summary.errors++;
+    } else if (
+      statusResult === "written" ||
+      Object.keys(otherFields).length > 0
+    ) {
+      summary.fixed++;
     }
   }
 }
