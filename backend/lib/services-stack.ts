@@ -23,6 +23,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import { ledgerRetentionEnv } from "./ledger-retention-config";
+import { datastoreEgressEnv } from "./datastore-egress-config";
 import {
   PYTHON_RUNTIME,
   LAMBDA_ARCHITECTURE,
@@ -1050,6 +1051,10 @@ def handler(event, context):
           HEALTH_CHECK_BATCH_SIZE: "10",
           POWERTOOLS_SERVICE_NAME: "citadel",
           POWERTOOLS_LOG_LEVEL: "INFO",
+          // Connection-test destinations (CIT-858): the same operator
+          // allowlist as the data store resolver, so a probe of a stored
+          // private data store judges it the way its connect did.
+          ...datastoreEgressEnv(),
         },
         timeout: cdk.Duration.minutes(5),
         memorySize: 256,

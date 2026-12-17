@@ -175,7 +175,7 @@ describe("Property 8: External adapter connection validation", () => {
         const adapter = new ExternalDatabaseAdapter("mongodb");
         // CIT-300: inject a DNS lookup that returns a public IP so the SSRF
         // guard doesn't reject arbitrary generated domains.
-        adapter._dnsLookup = async () => ["203.0.113.1"];
+        adapter._dnsLookup = async () => ["93.184.216.34"];
         const uri = port
           ? `mongodb://${host}:${port}/testdb`
           : `mongodb://${host}/testdb`;
@@ -318,7 +318,7 @@ describe("Property 9: External adapter connect delegates and throws on failure",
       fc.asyncProperty(tcpKindArb, portArb, async (kind, port) => {
         const adapter = new ExternalDatabaseAdapter(kind);
         // CIT-300: inject public DNS lookup to bypass SSRF guard
-        adapter._dnsLookup = async () => ["203.0.113.1"];
+        adapter._dnsLookup = async () => ["93.184.216.34"];
         // TCP mock triggers connect event by default, so this should succeed
         await expect(
           adapter.connect(

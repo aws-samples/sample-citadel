@@ -12,6 +12,7 @@
 import * as dns from "dns";
 import * as https from "https";
 import * as net from "net";
+import { classifyAddress, parseIpLiteral } from "./destination-guard";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -177,14 +178,23 @@ export function classifyIpv6(ip: string): IpClass {
  * Returns `'public'` only when the address is confirmed public.
  */
 export function classifyIp(ip: string): IpClass {
-  if (net.isIPv4(ip)) return classifyIpv4(ip);
-  if (net.isIPv6(ip)) return classifyIpv6(ip);
-
-  // Try bracket-stripped form for IPv6
   const stripped = ip.replace(/^\[/, "").replace(/\]$/, "");
-  if (net.isIPv6(stripped)) return classifyIpv6(stripped);
+  let label: IpClass;
+  if (net.isIPv4(ip)) label = classifyIpv4(ip);
+  else if (net.isIPv6(ip)) label = classifyIpv6(ip);
+  else if (net.isIPv6(stripped)) label = classifyIpv6(stripped);
+  else return "public"; // not an IP literal — caller decides
 
-  return "public"; // not an IP literal — caller decides
+  // CIT-858: the labels above name the classes this module has always
+  // reported. The address is public only if the shared destination guard,
+  // which also refuses the forms and ranges they miss (uncompressed
+  // IPv4-mapped, NAT64, 6to4, multicast IPv6, benchmarking and documentation
+  // IPv4), agrees. An address the guard cannot parse is not public either.
+  if (label === "public") {
+    const parsed = parseIpLiteral(net.isIPv4(ip) ? ip : stripped);
+    if (!parsed || classifyAddress(parsed) !== "public") return "reserved";
+  }
+  return label;
 }
 
 // ---------------------------------------------------------------------------

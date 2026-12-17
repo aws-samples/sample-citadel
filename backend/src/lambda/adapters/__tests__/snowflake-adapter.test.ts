@@ -35,6 +35,8 @@ describe("SnowflakeAdapter", () => {
 
   beforeEach(() => {
     adapter = new SnowflakeAdapter();
+    // CIT-858: the derived host is validated before the SDK connects.
+    adapter._dnsLookup = async () => ["93.184.216.34"];
     mockConnect.mockReset();
     mockDestroy.mockReset();
     mockCreateConnection.mockReset();

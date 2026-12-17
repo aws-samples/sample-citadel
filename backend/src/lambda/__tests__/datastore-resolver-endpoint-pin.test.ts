@@ -98,6 +98,7 @@ jest.mock("uuid", () => ({ v4: jest.fn().mockReturnValue("test-uuid") }));
 process.env.DATASTORES_TABLE = "TestDataStoresTable";
 
 import { handler } from "../datastore-resolver";
+import { stubPublicDns } from "../adapters/__tests__/helpers/public-dns";
 
 type HandlerEvent = Parameters<typeof handler>[0];
 
@@ -159,6 +160,8 @@ function useStore(type: string, config: Record<string, unknown>) {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  // CIT-858: the destination is validated before the driver is called.
+  stubPublicDns();
   mockDatabricksConnect.mockResolvedValue(undefined);
   mockSnowflakeConnect.mockImplementation((cb: (err: null) => void) =>
     cb(null),

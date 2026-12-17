@@ -57,6 +57,7 @@ The data store and integration subsystem provides a unified interface for regist
     - [Credential Vender](#credential-vender)
     - [Frontend Error Handling](#frontend-error-handling)
     - [Structured Logging](#structured-logging)
+  - [Connection-Test Destinations](#connection-test-destinations)
   - [Testing Strategy](#testing-strategy)
     - [Property-Based Tests](#property-based-tests)
     - [Additional Test Coverage](#additional-test-coverage)
@@ -876,6 +877,49 @@ Integration-related errors also use structured JSON:
   "action": "refused"
 }
 ```
+
+## Connection-Test Destinations
+
+The connection test of a data store connects, or hands credentials, to a host the caller typed. `createDataStore`, `connectDataStore`, `testDataStoreConnection` and the scheduled health monitor all run it, so the destination is validated before any socket opens or any SDK call is made (CIT-858; the first guard, CIT-300, covered the TCP and mongo paths with a public-only check). One validator, `backend/src/utils/destination-guard.ts`, judges every destination.
+
+**Who uses it**
+
+| Store | Path | What is validated |
+|---|---|---|
+| `EXTERNAL_POSTGRESQL`, `EXTERNAL_MYSQL`, `EXTERNAL_ELASTICSEARCH`, `EXTERNAL_REDIS` | `ExternalDatabaseAdapter.testTcpConnection` | `config.host` and `config.port` |
+| `EXTERNAL_MONGODB` | `ExternalDatabaseAdapter.testMongoConnection` | every host of the connection string; every SRV target of `mongodb+srv` |
+| `DATABRICKS` | `DatabricksAdapter.testConnection` | `config.host` as a DNS name, port 443, before the token goes to the driver |
+| `SNOWFLAKE` | `SnowflakeAdapter.testConnection` | the account identifier, then the host the SDK builds from it, port 443 |
+| `EXTERNAL_API` | `testApiConnection` | the URL, by `parsePublicHttpsUrl` (no socket is opened) |
+
+`url-safety.ts` `classifyIp` also asks the guard, so every `safeFetch` caller refuses the same addresses.
+
+**What is judged.** The host text is normalised first: trimmed, lower-cased, one trailing dot removed, IDN converted to ASCII, brackets removed from IPv6. A userinfo, port, path, whitespace, wildcard, `%` zone id or over-long name is refused. An IPv4 literal must be the canonical dotted quad: a decimal, hex, octal or short form (`2130706433`, `0x7f.1`, `0177.0.0.1`, `127.1`) is refused whatever it stands for. An IP literal is judged as parsed bytes, never by a regular expression on its text. A name is resolved once (A and AAAA, 2 s timeout, one try), every answer is judged, and the connection goes to the first validated address (IPv4 preferred), so there is no second lookup to rebind. The port is a number, or a string of one to five digits (the console stores what the user typed), from 1 to 65535.
+
+| Address class | Ranges | Reachable |
+|---|---|---|
+| public | IPv4 outside the lists below; IPv6 inside `2000::/3` outside the special-purpose blocks | always |
+| admissible | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7` except `fd00:ec2::254` | only through an allowlist entry |
+| never | `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16` (instance metadata, container credentials), `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, `240.0.0.0/4` (includes `255.255.255.255`); IPv6 `::`, `::1`, `fe80::/10`, `ff00::/8`, `fd00:ec2::254`, and everything outside `2000::/3` that is not ULA, which covers IPv4-mapped (`::ffff:a.b.c.d`, in any spelling), IPv4-compatible, NAT64 (`64:ff9b::/96`), 6to4, Teredo and documentation forms | never, whatever an entry says |
+
+A name whose answer holds one address that is not reachable is refused as a whole, so a public and a private address together do not pass. An IPv6 address outside `2000::/3` is refused without decoding what it embeds.
+
+**The operator allowlist.** `DATASTORE_EGRESS_ALLOWLIST` is an environment variable of the data store resolver and the health monitor, set from a deploy-time setting (see [DEPLOYMENT.md](DEPLOYMENT.md#data-store-egress-allowlist-cit-858)). A tenant cannot set it, and it is not stored in a data store's config. The default is empty: public destinations only. It is a JSON array of entries:
+
+```json
+[
+  { "host": "db.corp.example", "ports": [5432] },
+  { "cidr": "10.20.0.0/24", "ports": [5432, 6379] }
+]
+```
+
+A `host` entry matches the normalised destination name exactly: no wildcard, no substring, no prefix or suffix (`evil-db.corp.example` and `db.corp.example.evil.com` do not match `db.corp.example`). A `cidr` entry matches the numeric address, an IP literal or a resolved answer, by prefix bits, and its host bits must be zero. The destination port must be listed. An entry admits only the admissible ranges; the `never` ranges stay refused, so a list of `0.0.0.0/0` still cannot reach loopback or instance metadata. A host entry admits a name only if every answer is public or admissible and inside a matching entry's ports. A value that does not parse (bad JSON, an unknown key, a wildcard, a port outside 1 to 65535, more than 100 entries or 2000 characters) fails the synth, and at run time it gives an empty list and one log line.
+
+**MongoDB.** The connection string is split by hand: scheme `mongodb` or `mongodb+srv` only, userinfo before the last `@` removed, at most 10 hosts, each `host[:port]` (default 27017, bracketed IPv6) validated by the same function. A `mongodb+srv` string takes one host and no port; the `_mongodb._tcp.<host>` SRV answer is read once (at most 20 targets) and every target is validated and resolved. The test connects to the first validated address of the first host (for SRV, the first target at its SRV port). The test is a bare TCP connect and there is no MongoDB driver in `backend/package.json`, so there is no topology discovery that could reach an unvalidated host. A test in `external-adapter-destination.test.ts` fails if a driver dependency is added; the change that adds one must set `directConnection` and a validating `lookup` on every socket first.
+
+**What the caller sees.** A refused destination and an unreachable one return the same text, `Failed to reach <kind> at <host>:<port>`, where host and port are the caller's own input (at most 100 characters). Databricks and Snowflake return `Could not reach the endpoint` for a refusal and for any driver failure, and keep `Authentication failed for ...` for a 401. The reason (the address class), the DNS error and the driver text go to the server log only, and a refusal counts the `Citadel/Egress UrlRefused` metric (sites `external-adapter`, `databricks-adapter`, `snowflake-adapter`).
+
+**Limits.** The whole check, lookup and connect, has a 5 s budget; the connect never sends or reads data. Two things stay open and are recorded as RR-26 in [RISK_REGISTER.md](RISK_REGISTER.md): the open versus closed port of a public host is still visible to a caller who may create or update a data store, and the Databricks driver and the Snowflake SDK resolve the name again when they connect.
 
 ## Testing Strategy
 

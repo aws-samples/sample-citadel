@@ -51,6 +51,7 @@ import {
   roleMintingStatements,
 } from "./permissions-boundaries";
 import { ledgerRetentionEnv } from "./ledger-retention-config";
+import { datastoreEgressEnv } from "./datastore-egress-config";
 import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import {
   SEED_VERSION as SEED_BLUEPRINTS_VERSION,
@@ -3908,6 +3909,9 @@ export class BackendStack extends cdk.Stack {
           GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
           // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
           ...ledgerRetentionEnv(),
+          // Connection-test destinations (CIT-858): the operator allowlist of
+          // private hosts and ranges; empty means public destinations only.
+          ...datastoreEgressEnv(),
         },
         timeout: cdk.Duration.minutes(10),
         memorySize: 256,

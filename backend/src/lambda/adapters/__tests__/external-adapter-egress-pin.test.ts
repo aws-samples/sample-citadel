@@ -2,6 +2,7 @@
  * CIT-300: ExternalDatabaseAdapter must refuse private/link-local/metadata
  * addresses and connect to the pinned IP on success.
  */
+import * as net from "net";
 import { ExternalDatabaseAdapter } from "../external-adapter";
 
 describe("ExternalDatabaseAdapter — CIT-300 egress-pin guard", () => {
@@ -9,6 +10,10 @@ describe("ExternalDatabaseAdapter — CIT-300 egress-pin guard", () => {
 
   beforeEach(() => {
     adapter = new ExternalDatabaseAdapter("postgresql");
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
 
   describe("refuses metadata / private / link-local IPs", () => {
@@ -109,9 +114,15 @@ describe("ExternalDatabaseAdapter — CIT-300 egress-pin guard", () => {
       // Use a fake lookup that resolves to a public IP (TCP will fail since
       // nothing is listening, but the key assertion is that the adapter
       // does NOT refuse the connection attempt for SSRF reasons).
-      adapter._dnsLookup = async () => ["203.0.113.1"];
+      adapter._dnsLookup = async () => ["93.184.216.34"];
+      // Nothing is listening: the connect errors, with no real network egress.
+      jest.spyOn(net.Socket.prototype, "connect").mockImplementation(function (
+        this: net.Socket,
+      ) {
+        setImmediate(() => this.emit("error", new Error("ECONNREFUSED")));
+        return this;
+      } as never);
 
-      // TCP to 203.0.113.1 will time out or error — that's fine.
       // What matters: the adapter tried (success: false due to unreachable,
       // NOT due to SSRF rejection). We can tell by the message.
       const result = await adapter.testConnection({
