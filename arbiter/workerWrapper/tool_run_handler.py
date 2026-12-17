@@ -70,6 +70,8 @@ from typing import Any, Callable
 
 import boto3
 
+import egress_guard
+
 # ---------------------------------------------------------------------------
 # Collaborators reused verbatim from the existing governed tool-call path.
 # Imported at module scope (not re-implemented) so this module can never
@@ -213,24 +215,22 @@ def _invoke_http_binding(binding: dict, inputs: Any, credentials: dict | None) -
 
     ``credentials`` (scoped STS creds from credential vending) is accepted
     for signature parity with the other ``_invoke_*_binding`` executors but
-    is never sent: the binding URL is not checked, so any AWS credential
-    part put on this request (the session token as a bearer header
-    included) would reach whatever host the binding names, and again after
-    a redirect. The request carries only ``Content-Type``. The auth the
-    agent-import HTTP adapter offers (``backend/src/adapters/agent-source/
-    http-endpoint-adapter.ts``) is not reimplemented here."""
-    import urllib.request
+    is never sent: no AWS credential part reaches the binding URL.
 
-    headers = {"Content-Type": "application/json"}
-    req = urllib.request.Request(
-        binding["url"],
-        data=json.dumps(inputs).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=_binding_timeout_seconds()) as resp:
-        body = resp.read()
-        return json.loads(body) if body else None
+    CIT-861: the destination is validated by :mod:`egress_guard` before any
+    socket opens — a host is resolved once, every answer is judged, and the
+    request connects to the address that was judged (never to the name a
+    second time), with the original ``Host``/TLS server name kept. A
+    redirect is refused rather than followed. Every refusal from the guard
+    is :class:`egress_guard.EgressRefusedError`, whose message is the fixed
+    opaque string the guard defines — the only thing that reaches the
+    caller via ``process_tool_run``'s ``BINDING_ERROR`` text.
+    """
+    url = binding.get("url")
+    timeout_seconds = _binding_timeout_seconds()
+    body = json.dumps(inputs).encode("utf-8")
+    payload = egress_guard.post_json_pinned(url, body, timeout=timeout_seconds)
+    return json.loads(payload) if payload else None
 
 
 def _invoke_mcp_binding(binding: dict, inputs: Any, credentials: dict | None) -> Any:
@@ -272,6 +272,17 @@ def _invoke_mcp_binding(binding: dict, inputs: Any, credentials: dict | None) ->
     if not isinstance(server_url, str) or not server_url:
         raise McpBindingError("MCP_UNREACHABLE", "binding is missing a serverUrl")
 
+    # CIT-861: the destination's URL shape (scheme, userinfo, port) is
+    # judged eagerly, before a secretRef is resolved or any client is
+    # opened — a bad destination must never cause a secret read or a
+    # network call. The DNS answer itself is judged per-request by the
+    # guarded transport inside `_open_mcp_session`, since a name's answer
+    # can only be trusted at the moment each request is made.
+    try:
+        egress_guard.parse_public_https_url(server_url, allow_http=False)
+    except egress_guard.EgressRefusedError as exc:
+        raise McpBindingError("MCP_UNREACHABLE", str(exc)) from exc
+
     tool_name = binding.get("toolName")
     if not isinstance(tool_name, str) or not tool_name:
         raise McpBindingError("MCP_TOOL_ERROR", "binding is missing a toolName")
@@ -304,8 +315,13 @@ def _invoke_mcp_binding(binding: dict, inputs: Any, credentials: dict | None) ->
         raise McpBindingError("TIMEOUT", f"mcp call_tool exceeded {timeout_seconds}s") from exc
     except McpBindingError:
         raise
-    except Exception as exc:  # noqa: BLE001 — any transport/connection failure maps here
-        raise McpBindingError("MCP_UNREACHABLE", str(exc)) from exc
+    except BaseException as exc:  # noqa: BLE001 — unwrap an asyncio.TaskGroup's ExceptionGroup
+        refusal = _find_egress_refusal(exc)
+        if refusal is not None:
+            raise McpBindingError("MCP_UNREACHABLE", str(refusal)) from refusal
+        if isinstance(exc, Exception):
+            raise McpBindingError("MCP_UNREACHABLE", str(exc)) from exc
+        raise
 
     content_texts = [
         fence_untrusted(getattr(part, "text", ""), source="mcp-tool-output")
@@ -320,6 +336,25 @@ def _invoke_mcp_binding(binding: dict, inputs: Any, credentials: dict | None) ->
     return {"content": content_texts, "isError": False}
 
 
+def _find_egress_refusal(exc: BaseException) -> egress_guard.EgressRefusedError | None:
+    """Unwrap an :class:`ExceptionGroup` (``asyncio.TaskGroup`` wraps every
+    task's exception in one, Python 3.11+) looking for the destination
+    guard's refusal, so a DNS-rebind or an internal destination maps to the
+    fixed opaque message rather than the group's own generic text."""
+    if isinstance(exc, egress_guard.EgressRefusedError):
+        return exc
+    sub_exceptions = getattr(exc, "exceptions", None)
+    if sub_exceptions:
+        for sub in sub_exceptions:
+            found = _find_egress_refusal(sub)
+            if found is not None:
+                return found
+    cause = exc.__cause__
+    if cause is not None:
+        return _find_egress_refusal(cause)
+    return None
+
+
 @asynccontextmanager
 async def _open_mcp_session(server_url: str, transport: str, headers: dict, timeout_seconds: int):
     """Open the MCP transport (streamable-HTTP or SSE) and yield an
@@ -330,16 +365,36 @@ async def _open_mcp_session(server_url: str, transport: str, headers: dict, time
     a fake transport/session and exercise the surrounding dispatch,
     timeout, and error-mapping logic with no real network or `mcp` package
     behaviour involved.
+
+    CIT-861: every HTTP request the MCP client makes — the initial connect,
+    the SSE message POSTs, the message endpoint an SSE server announces —
+    goes through :func:`egress_guard.guarded_client_factory`'s transport,
+    which judges and pins each request's destination independently; nothing
+    here assumes a second request on the same transport reuses an earlier
+    judgement. ``streamablehttp_client`` was removed from the pinned
+    ``mcp==2.3.0`` SDK (the current entry point is
+    ``streamable_http_client``, taking an ``http_client`` rather than a
+    ``headers``/``timeout`` pair); the guarded client built below is passed
+    through that parameter so both transports share the same destination
+    guard and the same ``headers``/``auth`` shape ``sse_client`` still
+    takes directly.
     """
     from mcp import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
     from mcp.client.sse import sse_client
+    from mcp.client.streamable_http import streamable_http_client
 
-    client_cm = (
-        sse_client(server_url, headers=headers, timeout=timeout_seconds)
-        if transport == "sse"
-        else streamablehttp_client(server_url, headers=headers, timeout=timeout_seconds)
-    )
+    httpx = egress_guard.httpx_module()
+    client_factory = egress_guard.guarded_client_factory()
+
+    if transport == "sse":
+        client_cm = sse_client(
+            server_url, headers=headers, timeout=timeout_seconds,
+            httpx_client_factory=client_factory,
+        )
+    else:
+        http_client = client_factory(headers=headers, timeout=httpx.Timeout(timeout_seconds))
+        client_cm = streamable_http_client(server_url, http_client=http_client)
+
     async with client_cm as streams:
         read_stream, write_stream = streams[0], streams[1]
         async with ClientSession(read_stream, write_stream) as session:
