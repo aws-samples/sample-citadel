@@ -3,9 +3,12 @@
 ``_invoke_http_binding`` used to set ``Authorization: Bearer <sessionToken>``
 from the scoped STS credentials and post to the binding's URL with no host
 check. A hostile or mistaken binding URL (or a 302 to another host) therefore
-received a live session token. These tests perform the call against local
-servers that record every request line and header, and assert the token
-appears nowhere.
+received a live session token.
+
+CIT-861: the executor now connects only to a judged public address and never
+follows a redirect (``egress_guard``). These tests run the executor against a
+recording connection in place of the network and assert that the token, and
+every other part of the credentials, appears nowhere in what is sent.
 """
 from __future__ import annotations
 
@@ -13,13 +16,12 @@ import importlib
 import json
 import os
 import sys
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import egress_guard as eg  # noqa: E402
 import tool_run_handler as trh  # noqa: E402
 
 TOKEN = "FwoGZXIvYXdzEXAMPLE-session-token-not-real"
@@ -28,134 +30,112 @@ CREDENTIALS = {
     "secretAccessKey": "example-secret-access-key-not-real",
     "sessionToken": TOKEN,
 }
+URL = "https://hooks.example.com/hook"
 
 
-class _Recorder:
-    def __init__(self) -> None:
+class _Network:
+    """Records every request the executor makes; answers from ``responses``."""
+
+    def __init__(self, responses=None) -> None:
         self.requests: list[dict] = []
+        self.pinned: list[tuple] = []
+        self._responses = list(responses or [(200, "OK", b'{"ok": true}')])
 
     def raw(self) -> str:
         return json.dumps(self.requests)
 
+    def factory(self, pinned, timeout):
+        net = self
+        net.pinned.append((pinned.address, pinned.host, pinned.port))
+        status, reason, body = net._responses.pop(0)
 
-def _serve(recorder: _Recorder, redirect_to: str | None = None) -> HTTPServer:
-    class Handler(BaseHTTPRequestHandler):
-        def _handle(self) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length).decode("utf-8") if length else ""
-            recorder.requests.append(
-                {
-                    "method": self.command,
-                    "path": self.path,
-                    "headers": {k.lower(): v for k, v in self.headers.items()},
-                    "body": body,
-                }
-            )
-            if redirect_to:
-                self.send_response(302)
-                self.send_header("Location", redirect_to)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            payload = json.dumps({"ok": True}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+        class Conn:
+            def request(self, method, path, body=None, headers=None):
+                net.requests.append(
+                    {
+                        "method": method,
+                        "path": path,
+                        "headers": {k.lower(): v for k, v in (headers or {}).items()},
+                        "body": body.decode("utf-8") if isinstance(body, bytes) else body,
+                    }
+                )
 
-        do_POST = _handle
-        do_GET = _handle
+            def getresponse(self):
+                class R:
+                    pass
 
-        def log_message(self, *args) -> None:  # keep pytest output quiet
-            pass
+                r = R()
+                r.status, r.reason = status, reason
+                r.read = lambda amt=None: body
+                return r
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
+            def close(self):
+                pass
+
+        return Conn()
 
 
 @pytest.fixture(autouse=True)
-def _reload_module_and_bypass_proxies(monkeypatch):
+def _reload_module(monkeypatch):
     importlib.reload(trh)
-    for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
-    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setattr(eg, "system_resolver", lambda host, port: ["93.184.216.34"])
     yield
 
 
 @pytest.fixture
-def servers():
-    started: list[HTTPServer] = []
+def network(monkeypatch):
+    def install(responses=None) -> _Network:
+        net = _Network(responses)
+        monkeypatch.setattr(eg, "default_connection_factory", net.factory)
+        return net
 
-    def start(recorder: _Recorder, redirect_to: str | None = None) -> str:
-        server = _serve(recorder, redirect_to)
-        started.append(server)
-        return f"http://127.0.0.1:{server.server_address[1]}/hook"
-
-    yield start
-    for server in started:
-        server.shutdown()
-        server.server_close()
+    return install
 
 
 class TestHttpBindingNeverSendsTheSessionToken:
-    def test_binding_url_receives_no_authorization_header_and_no_token(self, servers):
-        rec = _Recorder()
-        url = servers(rec)
+    def test_binding_url_receives_no_authorization_header_and_no_token(self, network):
+        net = network()
 
-        out = trh._invoke_http_binding({"url": url}, {"q": 1}, CREDENTIALS)
+        out = trh._invoke_http_binding({"url": URL}, {"q": 1}, CREDENTIALS)
 
         assert out == {"ok": True}
-        assert len(rec.requests) == 1
-        assert "authorization" not in rec.requests[0]["headers"]
-        assert TOKEN not in rec.raw()
+        assert len(net.requests) == 1
+        assert "authorization" not in net.requests[0]["headers"]
+        assert TOKEN not in net.raw()
 
-    def test_no_credential_part_reaches_the_binding_url(self, servers):
-        rec = _Recorder()
-        url = servers(rec)
+    def test_no_credential_part_reaches_the_binding_url(self, network):
+        net = network()
 
-        trh._invoke_http_binding({"url": url}, {"q": 1}, CREDENTIALS)
+        trh._invoke_http_binding({"url": URL}, {"q": 1}, CREDENTIALS)
 
-        raw = rec.raw()
+        raw = net.raw()
         for part in CREDENTIALS.values():
             assert part not in raw
-        assert "x-amz-security-token" not in rec.requests[0]["headers"]
+        assert "x-amz-security-token" not in net.requests[0]["headers"]
 
-    def test_redirect_to_a_second_host_carries_no_token(self, servers):
-        second = _Recorder()
-        second_url = servers(second)
-        first = _Recorder()
-        first_url = servers(first, redirect_to=second_url)
+    @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+    def test_a_redirect_is_refused_so_no_second_host_is_ever_called(self, network, status):
+        net = network([(status, "Found", b"")])
 
-        try:
-            trh._invoke_http_binding({"url": first_url}, {"q": 1}, CREDENTIALS)
-        except Exception:
-            # Whether the redirect is followed is not under test here; what
-            # either server saw is.
-            pass
+        with pytest.raises(eg.EgressRefusedError):
+            trh._invoke_http_binding({"url": URL}, {"q": 1}, CREDENTIALS)
 
-        assert TOKEN not in first.raw()
-        assert TOKEN not in second.raw()
-        for rec in (first, second):
-            for request in rec.requests:
-                assert "authorization" not in request["headers"]
+        assert len(net.requests) == 1
+        assert len(net.pinned) == 1
+        assert TOKEN not in net.raw()
 
-    def test_request_body_is_the_tool_input_and_content_type_is_json(self, servers):
-        rec = _Recorder()
-        url = servers(rec)
+    def test_request_body_is_the_tool_input_and_content_type_is_json(self, network):
+        net = network()
 
-        trh._invoke_http_binding({"url": url}, {"q": 1}, CREDENTIALS)
+        trh._invoke_http_binding({"url": URL}, {"q": 1}, CREDENTIALS)
 
-        request = rec.requests[0]
+        request = net.requests[0]
         assert request["method"] == "POST"
         assert json.loads(request["body"]) == {"q": 1}
         assert request["headers"]["content-type"] == "application/json"
 
-    def test_still_accepts_none_credentials_like_the_other_executors(self, servers):
-        rec = _Recorder()
-        url = servers(rec)
+    def test_still_accepts_none_credentials_like_the_other_executors(self, network):
+        net = network()
 
-        assert trh._invoke_http_binding({"url": url}, {"q": 1}, None) == {"ok": True}
-        assert "authorization" not in rec.requests[0]["headers"]
+        assert trh._invoke_http_binding({"url": URL}, {"q": 1}, None) == {"ok": True}
+        assert "authorization" not in net.requests[0]["headers"]
