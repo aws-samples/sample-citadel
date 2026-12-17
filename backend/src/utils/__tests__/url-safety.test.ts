@@ -7,6 +7,7 @@
  * IP classifier.
  */
 
+import * as net from "net";
 import fc from "fast-check";
 import {
   classifyIp,
@@ -115,25 +116,75 @@ describe("classifyIp", () => {
 // ---------------------------------------------------------------------------
 
 describe("classifyIp — property tests", () => {
-  // Generator for random public IPv4 (first octet 1–9, 11–99, 128–223, excluding private ranges)
+  // Every IPv4 range the destination guard denies (CIT-858): the ranges
+  // classifyIp reports as non-public. Kept here as an independent table, so
+  // the generators do not depend on the code under test. A range removed from
+  // the guard makes the "rejects" property below fail; a range added to the
+  // guard but not here makes the "accepts" property fail.
+  const DENIED_IPV4: ReadonlyArray<readonly [string, number]> = [
+    ["0.0.0.0", 8], // this network
+    ["10.0.0.0", 8], // RFC 1918
+    ["100.64.0.0", 10], // carrier-grade NAT
+    ["127.0.0.0", 8], // loopback
+    ["169.254.0.0", 16], // link-local, instance metadata
+    ["172.16.0.0", 12], // RFC 1918
+    ["192.0.0.0", 24], // IETF protocol assignments
+    ["192.0.2.0", 24], // documentation
+    ["192.88.99.0", 24], // 6to4 relay anycast
+    ["192.168.0.0", 16], // RFC 1918
+    ["198.18.0.0", 15], // benchmarking
+    ["198.51.100.0", 24], // documentation
+    ["203.0.113.0", 24], // documentation
+    ["224.0.0.0", 4], // multicast
+    ["240.0.0.0", 4], // reserved, broadcast
+  ];
+  const deniedBlockList = new net.BlockList();
+  for (const [base, bits] of DENIED_IPV4) {
+    deniedBlockList.addSubnet(base, bits, "ipv4");
+  }
+  const isDeniedIpv4 = (ip: string): boolean =>
+    deniedBlockList.check(ip, "ipv4");
+
+  const dotted = (n: number): string =>
+    [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join(".");
+
+  // Random public IPv4: any address outside every denied range.
   const publicIpv4 = fc
+    .integer({ min: 0, max: 0xffffffff })
+    .map(dotted)
+    .filter((ip) => !isDeniedIpv4(ip));
+
+  // Random IPv4 inside one of the denied ranges.
+  const deniedIpv4 = fc
     .tuple(
-      fc.integer({ min: 1, max: 223 }),
-      fc.integer({ min: 0, max: 255 }),
-      fc.integer({ min: 0, max: 255 }),
-      fc.integer({ min: 0, max: 255 }),
+      fc.constantFrom(...DENIED_IPV4),
+      fc.integer({ min: 0, max: 0xffffffff }),
     )
-    .filter(([a, b]) => {
-      if (a === 10) return false;
-      if (a === 127) return false;
-      if (a === 172 && b >= 16 && b <= 31) return false;
-      if (a === 192 && b === 168) return false;
-      if (a === 169 && b === 254) return false;
-      if (a === 100 && b >= 64 && b <= 127) return false;
-      if (a === 0) return false;
-      return true;
-    })
-    .map(([a, b, c, d]) => `${a}.${b}.${c}.${d}`);
+    .map(([[base, bits], r]) => {
+      const baseInt = base
+        .split(".")
+        .reduce((acc, o) => acc * 256 + Number(o), 0);
+      const hostMask = bits === 0 ? 0xffffffff : 2 ** (32 - bits) - 1;
+      return dotted(baseInt + (r % (hostMask + 1)));
+    });
+
+  it("draws public IPv4 addresses outside every denied range", () => {
+    fc.assert(
+      fc.property(publicIpv4, (ip) => {
+        expect(isDeniedIpv4(ip)).toBe(false);
+      }),
+      { numRuns: 500 },
+    );
+  });
+
+  it("draws denied IPv4 addresses inside a denied range", () => {
+    fc.assert(
+      fc.property(deniedIpv4, (ip) => {
+        expect(isDeniedIpv4(ip)).toBe(true);
+      }),
+      { numRuns: 500 },
+    );
+  });
 
   it("accepts random public IPv4 addresses", () => {
     fc.assert(
@@ -142,6 +193,36 @@ describe("classifyIp — property tests", () => {
       }),
       { numRuns: 500 },
     );
+  });
+
+  it("rejects random IPv4 addresses inside every denied range", () => {
+    fc.assert(
+      fc.property(deniedIpv4, (ip) => {
+        expect(classifyIp(ip)).not.toBe("public");
+      }),
+      { numRuns: 1000 },
+    );
+  });
+
+  it("accepts the public addresses next to each denied range", () => {
+    for (const ip of [
+      "198.17.255.255",
+      "198.20.0.0",
+      "198.51.99.255",
+      "198.51.101.0",
+      "203.0.112.255",
+      "203.0.114.0",
+      "192.0.1.0",
+      "192.0.3.0",
+      "192.88.98.255",
+      "192.88.100.0",
+      "100.63.255.255",
+      "100.128.0.0",
+      "223.255.255.255",
+    ]) {
+      expect(isDeniedIpv4(ip)).toBe(false);
+      expect(classifyIp(ip)).toBe("public");
+    }
   });
 
   // Generator for private ranges
