@@ -55,6 +55,7 @@ import {
   assertManifestAccess,
   getLegacyAgentRow,
 } from "./registry-agent-record-resolver";
+import { resolveKind } from "../utils/citadel-kind";
 import { getGovernanceEnforce } from "../utils/governance-flag";
 import { assertRecordApprovedForAction } from "./record-approval-check";
 import { REGISTRY_STATUS_FIELD } from "./approval-cache-fields";
@@ -568,6 +569,13 @@ export async function publishApp(
   if (!registryRecord) {
     throw new Error(`App not found: ${appId}`);
   }
+  // Kind guard (CIT-856, remainder of CIT-854): agents, apps and tools share
+  // the registry's `agent` record type and recordId space, and an agent
+  // record's manifest is caller-written, so its `access` map must not make
+  // the record publishable. The gate below reads that map.
+  if (resolveKind(registryRecord) !== "app") {
+    throw new Error(`App not found: ${appId}`);
+  }
   await assertManifestAccess(appId, registryRecord, resolverEvent, "owner");
 
   // 1. Fetch app metadata and components
@@ -1053,6 +1061,13 @@ export async function unpublishApp(
   // gate as publishApp above; see that function's comment for rationale.
   const registryRecord = await getRegistryService().getResource("agent", appId);
   if (!registryRecord) {
+    throw new Error(`App not found: ${appId}`);
+  }
+  // Kind guard (CIT-856, remainder of CIT-854): agents, apps and tools share
+  // the registry's `agent` record type and recordId space, and an agent
+  // record's manifest is caller-written, so its `access` map must not make
+  // the record publishable. The gate below reads that map.
+  if (resolveKind(registryRecord) !== "app") {
     throw new Error(`App not found: ${appId}`);
   }
   await assertManifestAccess(appId, registryRecord, resolverEvent, "owner");

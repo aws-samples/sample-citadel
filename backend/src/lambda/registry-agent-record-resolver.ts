@@ -2398,6 +2398,17 @@ async function updateApp(
     throw new Error("App not found");
   }
 
+  // Kind guard (CIT-856, remainder of CIT-854): only a platform decision may
+  // reach an agent or tool record through updateApp (the approvals queue
+  // sends those decisions here). Anything else is an app edit, and the
+  // gate and preflight below read the record's manifest, which on an agent
+  // record is caller-written. Refuse before they do, so the answer cannot
+  // describe the forged manifest (a version conflict, an organisation
+  // mismatch). commitManifestMutation repeats the check under the lock.
+  if (!isPlatformDecisionOnly(input) && resolveKind(existing) !== "app") {
+    throw new Error("App not found");
+  }
+
   // Editor-gate (finding 8f8fd119) — BEFORE any write. See
   // assertManifestAccess for the store rationale (Registry manifest `access`
   // map, not the ACCESS# DDB rows). Content edits, status transitions, and
@@ -3729,6 +3740,11 @@ export async function ensureAppAgentBindings(
 
   const record = await getRegistryService().getResource("agent", appId);
   if (!record) {
+    throw new Error("App not found");
+  }
+  // Kind guard (CIT-856): this helper has no access gate of its own and reads
+  // the manifest's agentBindings, which an agent record's writer controls.
+  if (resolveKind(record) !== "app") {
     throw new Error("App not found");
   }
   const existingBindings = readManifest(record).agentBindings || [];
