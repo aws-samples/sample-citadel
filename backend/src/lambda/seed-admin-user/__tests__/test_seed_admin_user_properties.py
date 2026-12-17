@@ -7,6 +7,7 @@ admin user in Cognito. The handler must:
   - Create the user with a temporary password (Permanent=False)
   - Skip creation if admin email is not provided
   - Be idempotent (skip if user already exists)
+  - Write the admin's UserOrgMembership row, once, never over an existing row
   - Never raise — errors go via cfnresponse
 """
 
@@ -28,6 +29,7 @@ os.environ["USER_POOL_ID"] = "us-east-1_FakePool"
 os.environ["ADMIN_EMAIL"] = "admin@example.com"
 os.environ["ADMIN_FIRST_NAME"] = "Admin"
 os.environ["ADMIN_LAST_NAME"] = "User"
+os.environ["USER_ORG_MEMBERSHIP_TABLE"] = "citadel-user-org-membership-test"
 os.environ["ADMIN_PASSWORD_SECRET_ARN"] = (
     "arn:aws:secretsmanager:us-east-1:123456789012:secret:citadel/admin-password-dev-AbCdEf"
 )
@@ -49,14 +51,36 @@ BASE_EVENT = {
 FAKE_CONTEXT = type("Ctx", (), {"log_stream_name": "test-stream"})()
 
 
+ADMIN_SUB = "11111111-2222-3333-4444-555555555555"
+
+
 def _make_cognito_mock(user_exists=False):
     mock = MagicMock()
     exc = type("UserNotFoundException", (Exception,), {})
     mock.exceptions.UserNotFoundException = exc
+    attrs = [
+        {"Name": "sub", "Value": ADMIN_SUB},
+        {"Name": "email", "Value": "admin@example.com"},
+    ]
     if user_exists:
-        mock.admin_get_user.return_value = {"Username": "admin@example.com"}
+        mock.admin_get_user.return_value = {
+            "Username": "admin@example.com",
+            "UserAttributes": attrs,
+        }
     else:
         mock.admin_get_user.side_effect = exc("not found")
+        mock.admin_create_user.return_value = {
+            "User": {"Username": "admin@example.com", "Attributes": attrs}
+        }
+    return mock
+
+
+def _make_ddb_mock(row_exists=False):
+    mock = MagicMock()
+    if row_exists:
+        err = Exception("The conditional request failed")
+        err.response = {"Error": {"Code": "ConditionalCheckFailedException"}}
+        mock.put_item.side_effect = err
     return mock
 
 
@@ -68,12 +92,14 @@ def _make_sm_mock(password="GeneratedPass1!"):
     return mock
 
 
-def _client_factory(cognito_mock, sm_mock):
+def _client_factory(cognito_mock, sm_mock, ddb_mock):
     def factory(service_name, **kwargs):
         if service_name == "cognito-idp":
             return cognito_mock
         if service_name == "secretsmanager":
             return sm_mock
+        if service_name == "dynamodb":
+            return ddb_mock
         raise ValueError(f"Unexpected service: {service_name}")
     return factory
 
@@ -87,12 +113,19 @@ def _load_handler():
     return index.handler, index
 
 
-def _run_handler(event, cognito_mock=None, sm_mock=None, env_overrides=None):
-    """Run the handler with mocked AWS clients. Returns (cfn_send_mock, cognito, sm)."""
+def _run_handler(
+    event, cognito_mock=None, sm_mock=None, env_overrides=None, ddb_mock=None
+):
+    """Run the handler with mocked AWS clients. Returns (cfn_send_mock, cognito, sm).
+
+    The DynamoDB mock is `ddb_mock` (readable by the caller who passed it).
+    """
     if cognito_mock is None:
         cognito_mock = _make_cognito_mock()
     if sm_mock is None:
         sm_mock = _make_sm_mock()
+    if ddb_mock is None:
+        ddb_mock = _make_ddb_mock()
 
     env = env_overrides or {}
 
@@ -106,7 +139,7 @@ def _run_handler(event, cognito_mock=None, sm_mock=None, env_overrides=None):
     mock_cfn_module.FAILED = "FAILED"
 
     mock_boto3 = MagicMock()
-    mock_boto3.client.side_effect = _client_factory(cognito_mock, sm_mock)
+    mock_boto3.client.side_effect = _client_factory(cognito_mock, sm_mock, ddb_mock)
 
     with patch.dict(os.environ, env, clear=False):
         # Clear cached modules so index.py re-imports with our mocks
@@ -237,4 +270,129 @@ class TestErrorHandling:
 
         mock_send, _, _ = _run_handler(event, sm_mock=sm)
 
+        assert mock_send.call_args[0][2] == "FAILED"
+
+
+class TestMembershipRow:
+    """CIT-857: the seeded admin gets its UserOrgMembership row, so after the
+    tenancy listing reads the row (CIT-855) a fresh environment's admin keeps
+    its organisation."""
+
+    @staticmethod
+    def _item(ddb):
+        ddb.put_item.assert_called_once()
+        return ddb.put_item.call_args[1]
+
+    def test_create_writes_membership_row_for_the_new_admin(self):
+        event = {**BASE_EVENT, "RequestType": "Create"}
+        ddb = _make_ddb_mock()
+
+        mock_send, _, _ = _run_handler(event, ddb_mock=ddb)
+
+        kwargs = self._item(ddb)
+        assert kwargs["TableName"] == "citadel-user-org-membership-test"
+        item = kwargs["Item"]
+        assert item["sub"] == {"S": ADMIN_SUB}
+        assert item["orgName"] == {"S": "Default"}
+        assert item["role"] == {"S": "admin"}
+        assert item["updatedBy"] == {"S": "seed-admin-user"}
+        assert item["updatedAt"]["S"]
+        assert mock_send.call_args[0][2] == "SUCCESS"
+
+    def test_row_org_matches_the_attribute_the_seed_sets(self):
+        event = {**BASE_EVENT, "RequestType": "Create"}
+        cognito = _make_cognito_mock()
+        ddb = _make_ddb_mock()
+
+        _run_handler(event, cognito_mock=cognito, ddb_mock=ddb)
+
+        attrs = {
+            a["Name"]: a["Value"]
+            for a in cognito.admin_create_user.call_args[1]["UserAttributes"]
+        }
+        assert (
+            self._item(ddb)["Item"]["orgName"]["S"] == attrs["custom:organization"]
+        )
+
+    def test_row_write_never_overwrites_an_existing_row(self):
+        event = {**BASE_EVENT, "RequestType": "Create"}
+        ddb = _make_ddb_mock()
+
+        _run_handler(event, ddb_mock=ddb)
+
+        kwargs = self._item(ddb)
+        assert "attribute_not_exists" in kwargs["ConditionExpression"]
+
+    def test_existing_row_is_left_alone_and_sends_success(self):
+        event = {**BASE_EVENT, "RequestType": "Create"}
+        ddb = _make_ddb_mock(row_exists=True)
+
+        mock_send, _, _ = _run_handler(event, ddb_mock=ddb)
+
+        assert mock_send.call_args[0][2] == "SUCCESS"
+
+    def test_existing_user_still_gets_a_row(self):
+        """A retry after a failed first run finds the user and fills the gap."""
+        event = {**BASE_EVENT, "RequestType": "Create"}
+        cognito = _make_cognito_mock(user_exists=True)
+        ddb = _make_ddb_mock()
+
+        mock_send, cog, _ = _run_handler(event, cognito_mock=cognito, ddb_mock=ddb)
+
+        cog.admin_create_user.assert_not_called()
+        assert self._item(ddb)["Item"]["sub"] == {"S": ADMIN_SUB}
+        assert mock_send.call_args[0][2] == "SUCCESS"
+
+    def test_running_twice_writes_the_same_row_key_both_times(self):
+        event = {**BASE_EVENT, "RequestType": "Update"}
+        ddb = _make_ddb_mock()
+
+        _run_handler(event, ddb_mock=ddb)
+        _run_handler(event, ddb_mock=ddb)
+
+        subs = {c[1]["Item"]["sub"]["S"] for c in ddb.put_item.call_args_list}
+        assert subs == {ADMIN_SUB}
+
+    def test_other_dynamodb_error_sends_failed(self):
+        event = {**BASE_EVENT, "RequestType": "Create"}
+        ddb = _make_ddb_mock()
+        err = Exception("AccessDeniedException")
+        err.response = {"Error": {"Code": "AccessDeniedException"}}
+        ddb.put_item.side_effect = err
+
+        mock_send, _, _ = _run_handler(event, ddb_mock=ddb)
+
+        assert mock_send.call_args[0][2] == "FAILED"
+
+    def test_no_row_when_admin_email_is_not_provided(self):
+        event = {**BASE_EVENT, "RequestType": "Create"}
+        ddb = _make_ddb_mock()
+
+        _run_handler(event, ddb_mock=ddb, env_overrides={"ADMIN_EMAIL": ""})
+
+        ddb.put_item.assert_not_called()
+
+    def test_missing_sub_sends_failed_and_writes_no_row(self):
+        event = {**BASE_EVENT, "RequestType": "Create"}
+        cognito = _make_cognito_mock()
+        cognito.admin_create_user.return_value = {
+            "User": {"Username": "admin@example.com", "Attributes": []}
+        }
+        ddb = _make_ddb_mock()
+
+        mock_send, _, _ = _run_handler(event, cognito_mock=cognito, ddb_mock=ddb)
+
+        ddb.put_item.assert_not_called()
+        assert mock_send.call_args[0][2] == "FAILED"
+
+    def test_missing_table_name_sends_failed(self):
+        event = {**BASE_EVENT, "RequestType": "Create"}
+        ddb = _make_ddb_mock()
+        saved = os.environ.pop("USER_ORG_MEMBERSHIP_TABLE")
+        try:
+            mock_send, _, _ = _run_handler(event, ddb_mock=ddb)
+        finally:
+            os.environ["USER_ORG_MEMBERSHIP_TABLE"] = saved
+
+        ddb.put_item.assert_not_called()
         assert mock_send.call_args[0][2] == "FAILED"

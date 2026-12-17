@@ -1219,7 +1219,7 @@ This alarm treats missing data as breaching. Absence of the metric is the failur
 **First checks.**
 
 1. Find the log lines. Filter the log groups of the resolvers (or Logs Insights over `/aws/lambda/*`) for `platform_admin_cross_org_access` with `access` = `write`. Each line carries `site`, `access`, `callerOrg`, `targetOrgs` and `targetOrgCount`, never row content. `site` is the file name and function, for example `integration-resolver#createIntegration`; the row of `backend/test/fixtures/platform-admin-sites.json` with that file and function names the operation.
-2. Compare `callerOrg` and `targetOrgs`. A `callerOrg` of `null` is an admin whose token carries no organisation claim (the seeded admin has no membership row), so every organisation it touches is another one.
+2. Compare `callerOrg` and `targetOrgs`. A `callerOrg` of `null` is an admin whose token carries no organisation claim (an admin without a membership row, such as one seeded before CIT-857), so every organisation it touches is another one.
 3. Match the time to a person and a reason: the AppSync request id in the same log stream gives the caller's identity in the resolver logs, and an incident or a support ticket usually explains an intended use.
 4. Check the `Site` series (`Citadel/Authz PlatformAdminCrossOrgAccess`, dimensions `Site` and `Access`) for a burst on one site, which points at a script or a UI loop and not at one operator.
 
