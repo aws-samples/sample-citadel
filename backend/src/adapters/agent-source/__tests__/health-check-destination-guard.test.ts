@@ -252,6 +252,27 @@ describe.each(ADAPTERS)(
       expect(globalFetch).not.toHaveBeenCalled();
     });
 
+    // CIT-862: the limits are written out here, not imported, so a change of
+    // either value or dropping either one fails this test.
+    it("gives the transport a 5 second time limit and a 64 KiB body cap", async () => {
+      const transport = jest.fn(async () => ({
+        status: 200,
+        headers: {},
+        body: Buffer.from(""),
+      }));
+
+      await probe("https://agent.example.com/health", {
+        dnsLookup: async () => [PUBLIC_IP],
+        transport: transport as unknown as SafeFetchTransport,
+      });
+
+      expect(transport).toHaveBeenCalledTimes(1);
+      const deps = (transport.mock.calls[0] as unknown[])[2];
+      expect(deps).toEqual(
+        expect.objectContaining({ timeoutMs: 5000, maxBodyBytes: 65536 }),
+      );
+    });
+
     it("reports a non-2xx answer of a public endpoint with its status", async () => {
       const res = await probe("https://agent.example.com/health", {
         dnsLookup: async () => [PUBLIC_IP],
