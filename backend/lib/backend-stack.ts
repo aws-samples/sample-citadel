@@ -2591,6 +2591,8 @@ export class BackendStack extends cdk.Stack {
           ADMIN_FIRST_NAME: process.env.ADMIN_FIRST_NAME || "Admin",
           ADMIN_LAST_NAME: process.env.ADMIN_LAST_NAME || "User",
           ADMIN_PASSWORD_SECRET_ARN: adminPasswordSecret.secretArn,
+          // The function writes the seeded admin's membership row (CIT-857).
+          USER_ORG_MEMBERSHIP_TABLE: userOrgMembershipTable.tableName,
         },
         logGroup: new logs.LogGroup(this, "SeedAdminUserFunctionLogs", {
           retention: logs.RetentionDays.ONE_WEEK,
@@ -2613,6 +2615,16 @@ export class BackendStack extends cdk.Stack {
           "cognito-idp:AdminUpdateUserAttributes",
         ],
         resources: [this.userPool.userPoolArn],
+      }),
+    );
+
+    // PutItem on the membership table, and nothing else on DynamoDB: the
+    // function fills the admin's row once and never reads or deletes one.
+    seedAdminUserLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:PutItem"],
+        resources: [userOrgMembershipTable.tableArn],
       }),
     );
 
@@ -2640,6 +2652,7 @@ export class BackendStack extends cdk.Stack {
     // Ensure the Custom Resource runs after user pool and admin group are created
     seedAdminUserResource.node.addDependency(this.userPool);
     seedAdminUserResource.node.addDependency(adminGroup);
+    seedAdminUserResource.node.addDependency(userOrgMembershipTable);
 
     // Grant EventBridge permissions
     // NOTE: grants for projectResolverFunction, conversationResolverFunction,
