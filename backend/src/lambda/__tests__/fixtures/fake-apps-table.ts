@@ -26,6 +26,10 @@ class ConditionalCheckFailedException extends Error {
   }
 }
 
+/** The condition `demoteAppMetaStatus` sends; the fake matches it verbatim. */
+const DEMOTE_META_CONDITION =
+  "attribute_exists(appId) AND (attribute_not_exists(#status) OR #status <> :published)";
+
 const LIST_APPS_QUERY_FILTER =
   "attribute_not_exists(citadelKind) OR citadelKind = :app";
 const LIST_APPS_SCAN_FILTER = `sortId = :meta AND (${LIST_APPS_QUERY_FILTER})`;
@@ -117,6 +121,20 @@ export class FakeAppsTable {
         row[names[lhs] ?? lhs] = values[rhs];
       }
       this.rows.set(key, row);
+      return {};
+    }
+    if (input.ConditionExpression === DEMOTE_META_CONDITION) {
+      // demoteAppMetaStatus (apps-table-meta): the row must exist and must
+      // not be PUBLISHED; then status and updatedAt are overwritten.
+      const v = input.ExpressionAttributeValues;
+      const ok = existing !== undefined && existing.status !== v[":published"];
+      this.log.push(`demote:${key}:${ok ? "ok" : "denied"}`);
+      if (!ok) throw new ConditionalCheckFailedException();
+      this.rows.set(key, {
+        ...existing,
+        status: v[":draft"],
+        updatedAt: v[":now"],
+      });
       return {};
     }
     if (input.ConditionExpression !== "ownerToken = :tok") {

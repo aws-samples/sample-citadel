@@ -144,6 +144,7 @@ import {
 import {
   upsertAppMeta,
   updateAppMetaFields,
+  demoteAppMetaStatus,
   deleteAppMeta,
   APP_META_KIND,
   APP_META_SORT_VALUE,
@@ -977,11 +978,13 @@ async function commitManifestMutation<C = undefined>(opts: {
     }
     await assertManifestAccess(appId, preRecord, access.event, access.role);
   }
-  return withManifestLock(appId, async (lock) => {
+  let statusBefore: string | undefined;
+  const result = await withManifestLock(appId, async (lock) => {
     const record = await getRegistryService().getResource("agent", appId);
     if (!record) {
       throw new Error("App not found");
     }
+    statusBefore = record.status;
     // Re-checked under the lock against the fresh record, mirroring the
     // access re-check immediately below: the pre-lock read is only a gate,
     // never trusted for the write (see this function's doc comment).
@@ -1008,6 +1011,19 @@ async function commitManifestMutation<C = undefined>(opts: {
     });
     return { record: updated, context: planned.context };
   });
+
+  // CIT-864: the registry settles an APPROVED or REJECTED record on DRAFT
+  // after a content edit; mirror that to the AppsTable row so listApps does
+  // not keep showing the old status. Outside the lock, best effort (the
+  // helper never throws), and never over a PUBLISHED row. getApp reads the
+  // registry status, so a missed mirror only leaves the list stale.
+  if (
+    (statusBefore === "APPROVED" || statusBefore === "REJECTED") &&
+    result.record.status === "DRAFT"
+  ) {
+    await demoteAppMetaStatus(APPS_TABLE, appId, new Date().toISOString());
+  }
+  return result;
 }
 
 /**
@@ -1845,7 +1861,7 @@ async function getApp(
   );
 
   // Merge publish-time fields from the AppsTable (DDB is authoritative for
-  // status, endpointUrl, apiId after publishApp runs).
+  // the PUBLISHED status, endpointUrl and apiId after publishApp runs).
   try {
     const ddbResult = await getDocClient().send(
       new GetCommand({
@@ -1855,7 +1871,11 @@ async function getApp(
     );
     const meta = ddbResult.Item;
     if (meta) {
-      if (meta.status) projected.status = meta.status;
+      // Only PUBLISHED lives on the row alone; every other status is the
+      // registry record's. A content edit settles an approved app on DRAFT
+      // in the registry, and a row status written earlier (APPROVED, or the
+      // DRAFT that unpublish writes) would otherwise hide that (CIT-864).
+      if (meta.status === "PUBLISHED") projected.status = meta.status;
       if (meta.endpointUrl) projected.endpointUrl = meta.endpointUrl;
       if (meta.apiId) projected.apiId = meta.apiId;
     }

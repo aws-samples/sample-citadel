@@ -238,6 +238,18 @@ describe("publishApp: app registry-approval gate (CIT-481)", () => {
     },
   );
 
+  test("the refusal tells the user to submit the app for review and have an administrator approve it", async () => {
+    seedOwnerApp("app-1", {}, "DRAFT");
+
+    await expect(
+      publishApp("app-1", "user-1", OWNER_EVENT, defaultDeps),
+    ).rejects.toThrow(
+      "App app-1 is not approved for publish (status: DRAFT). Submit it for review from the app page and have an administrator approve it, then publish.",
+    );
+
+    expectNothingProvisioned();
+  });
+
   test.each(["permissive", "shadow"] as const)(
     "gate is unconditional: %s governance mode still refuses a DRAFT app",
     async (mode) => {

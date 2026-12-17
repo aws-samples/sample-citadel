@@ -430,6 +430,19 @@ guidance:
    The `publishApp` mutation enforces the same rule server-side: it refuses
    any app whose registry record is not `APPROVED` (or whose status cannot be
    read) before provisioning anything.
+   An edit to an approved app (binding or changing an agent or workflow,
+   for example) returns its registry record to `DRAFT` and invalidates the
+   approval, so repeat this step after the last edit. `getApp` takes the
+   status from the registry record; only `PUBLISHED`, which lives on the
+   AppsTable metadata row alone, comes from the row. The app page therefore
+   shows `DRAFT` and **Submit for review** again, and no **Publish** button.
+   The mutations that go through `commitManifestMutation` (component,
+   binding, access, config and auth edits) also write `DRAFT` to the row,
+   unless it is `PUBLISHED`, so the app list agrees; workflow bind and
+   unbind do not yet, so the list can keep the old status after one until
+   the next status change. A refused publish says to submit the app for
+   review and have an administrator approve it, and the console reloads the
+   app instead of offering a retry.
 4. **Publish**, then **Confirm Publish** — this returns the endpoint URL and
    the API key, which is shown only once.
 5. After publishing, the **API Dashboard** appears in the app.
