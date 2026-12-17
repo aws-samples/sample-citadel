@@ -207,6 +207,19 @@ Seven progress event types stream to the UI while a run is in flight:
 
 Delivery chain: the fan-out Lambda (`backend/src/lambda/workflow-progress-fanout.ts`) receives each EventBridge event and calls the `publishWorkflowProgress` mutation, which triggers the `onWorkflowProgress(executionId)` GraphQL subscription. Each event carries `executionId`, `workflowId`, `eventType`, `nodeId`, `status`, `output`, `error`, and `timestamp`. The EventBridge `correlationId` is the `executionId`, so a run is traceable end to end.
 
+### A run is refused when an agent cannot run
+
+Before it records a run, `startExecution` reads the agent of every node (`backend/src/lambda/utils/workflow-agent-preflight.ts`). It refuses the start, with no execution row and no event, when an agent:
+
+- has no code binding: its record lacks a non-empty `codeKey` or `codeSha256` (the same test the worker applies, see [AGENT_RECORDS.md](./AGENT_RECORDS.md)), in every governance mode; or
+- is not `APPROVED`, when the caller's organisation runs strict governance. Under shadow and permissive governance a `DRAFT` agent still starts, as the dispatch gate only logs it. An agent row with no status field is excused only when it was created before the grandfathering cutoff, as at dispatch.
+
+A seeded agent (the Echo Demo's `demo-echo-agent`, for one) is stored as two rows: a canonical row that holds the code binding, and a thin pointer under the agent's name that holds only the pointer and the status. The check resolves the node's agent name through the pointer to the canonical row for the code test, as the worker does, and reads the status from the pointer, as the dispatch gate does. A pointer whose canonical row is missing is not judged for code; the worker refuses it.
+
+The error names each agent with what it needs (`code`, `approval` or both) and what to do: save the agent's code in its Code tab (the save binds the code and returns the agent to `DRAFT`), then submit it for approval and have an admin approve it. A workflow stays `PUBLISHED`; start it again after the fix. The check is advisory. If the agents table or the governance mode cannot be read, the start goes ahead and the worker and the step runner refuse at the first node as before. It does not cover an agent whose row is missing, or the evaluation runner's dispatch of a workflow.
+
+A workflow with a conditional branch to an agent that cannot run is refused even when that branch would not be taken.
+
 ### Cancelling a run
 
 `cancelExecution` marks the execution `cancelled` and every `pending` or `running` node `cancelled`. A `workflow.failed` event carrying the cancellation reason notifies subscribers.
@@ -225,6 +238,8 @@ curl -X POST "https://<apiId>.execute-api.<region>.amazonaws.com/invoke" \
 ```
 
 The call is asynchronous: a `200` means the invoke event was accepted, not that the workflow ran or completed, and the response carries no execution id. Results land in the app's Executions tab like any other run.
+
+When an agent of the bound workflow cannot run (see [A run is refused when an agent cannot run](#a-run-is-refused-when-an-agent-cannot-run)), the handler writes a `failed` execution whose error names the agents and the fix, and starts no node. The caller still gets the `200`; the reason is in the app's Executions tab.
 
 ### Finding the workflowId
 
@@ -320,6 +335,7 @@ The workflow execution path follows least privilege:
 |---------|-------|-----|
 | Run is disabled on a workflow card or the canvas | The workflow is `DRAFT` — `startExecution` requires `PUBLISHED` | Publish from the app card or the canvas run-controls bar |
 | Unpublish fails with "bound to app ..., which is PUBLISHED" | The workflow belongs to an app that is currently `PUBLISHED` and serving it | Unpublish the app first, then unpublish the workflow |
+| Run fails at start with "N agents of this workflow cannot run" (or the app's Executions tab shows a failed run with that error) | An agent has no code binding, or is not `APPROVED` under strict governance | Do what the error says for each named agent: save its code in the Code tab, submit it for approval, have an admin approve it; then start again |
 | Publish fails citing an agent reference | A node's `agentId` does not exist — commonly a leftover `placeholder-` agent from a template blueprint | Remap the placeholder slots to real agents (the import dialog does this at import time; otherwise edit the nodes on the canvas) |
 | Importing a blueprint fails with "Only published blueprints can be imported" | The blueprint is `DRAFT` — the server enforces `PUBLISHED` at import time (the catalog itself lists blueprints regardless of status) | Publish the blueprint (canvas Save publishes automatically) |
 | A model or prompt override did not take effect | The value exceeded its cap (256 characters for `modelOverride`; `WORKER_MAX_PROMPT_ADDITION_CHARS`, default 4,000, for `systemPromptAddition`), so the worker skipped it with a warning | Shorten the value, or raise `WORKER_MAX_PROMPT_ADDITION_CHARS` for prompt additions |

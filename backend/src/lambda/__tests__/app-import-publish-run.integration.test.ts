@@ -419,11 +419,28 @@ function seedBlueprint(): void {
 }
 
 function seedEchoAgent(): void {
+  // The two rows arbiter/seedConfig/index.py writes for a seeded agent whose
+  // registry record exists: the canonical row (id = the record id) carries the
+  // code binding and the status; the name-keyed row is a thin pointer to it
+  // with no name and no binding. The worker follows the pointer to the
+  // binding; the start pre-flight (CIT-863) must do the same.
+  store("citadel-agents-test").set("rec-demo-echo-agent", {
+    agentId: "rec-demo-echo-agent",
+    name: "demo-echo-agent",
+    orgId: "org-1",
+    citadelKind: "agent",
+    registryStatus: "APPROVED",
+    registryRecordId: "rec-demo-echo-agent",
+    codeKey: "agents/rec-demo-echo-agent/demo_echo_agent.py",
+    codeSha256: "0".repeat(64),
+  });
   store("citadel-agents-test").set("demo-echo-agent", {
     agentId: "demo-echo-agent",
+    _canonicalRecordId: "rec-demo-echo-agent",
     orgId: "org-1",
-    name: "Demo Echo Agent",
-    status: "ACTIVE",
+    state: "ACTIVE",
+    registryStatus: "APPROVED",
+    registryRecordId: "rec-demo-echo-agent",
   });
 }
 

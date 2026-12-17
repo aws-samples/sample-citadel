@@ -36,6 +36,10 @@ import {
   type PlatformAdminAccess,
 } from "../utils/platform-admin-audit";
 import { assertWriteAllowed } from "../utils/write-gate";
+import {
+  describeUnrunnableAgents,
+  findUnrunnableAgents,
+} from "./utils/workflow-agent-preflight";
 import { mintRunId, buildDispatchContext } from "../utils/run-id";
 import {
   METRIC_NAMESPACE,
@@ -582,6 +586,33 @@ async function startExecution(
   // via getExecution/listExecutions (which reconcile orgId against the
   // caller's org). requireCallerOrg fail-closes for org-less callers.
   const callerOrg = await requireCallerOrg(event, "ExecutionResolver");
+
+  // CIT-863 (decision D34, option A): refuse before the execution row is
+  // written when an agent of the workflow cannot run (no code binding; not
+  // APPROVED under strict governance), naming the agents and the fix. The
+  // worker and the step runner refuse the same agents at the first node
+  // dispatched, but with only an error class. Placed after the tenant check
+  // and the role gate so a caller who may not start the workflow learns
+  // nothing about its agents.
+  const unrunnable = await findUnrunnableAgents({
+    docClient,
+    definition: workflow.definition,
+    orgName: callerOrg,
+  });
+  if (unrunnable.length > 0) {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        message: "execution-resolver: start refused, agents cannot run",
+        workflowId,
+        agents: unrunnable.map((a) => ({
+          agentId: a.agentId,
+          needs: a.needs,
+        })),
+      }),
+    );
+    throw new Error(describeUnrunnableAgents(unrunnable));
+  }
 
   const execution = {
     executionId,

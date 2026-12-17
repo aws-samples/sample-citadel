@@ -35,6 +35,10 @@ import {
 import { IdempotencyGuard } from "../utils/idempotency";
 import { sanitizeUntrustedJson } from "../utils/sanitize-untrusted-json";
 import { mintRunId, buildDispatchContext } from "../utils/run-id";
+import {
+  describeUnrunnableAgents,
+  findUnrunnableAgents,
+} from "./utils/workflow-agent-preflight";
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -401,6 +405,39 @@ async function processAppInvoke(
     error: null,
     runId,
   };
+
+  // 8c. CIT-863 (decision D34, option A): an agent that cannot run (no code
+  // binding; not APPROVED under strict governance) would fail the run at its
+  // first node with only an error class. This path is asynchronous, so the
+  // API caller gets no text: record the refusal as a FAILED execution whose
+  // `error` names the agents and the fix, and emit no start event, so no node
+  // is dispatched. The row carries the same snapshots and runId as a started
+  // one, so the console lists and opens it like any failed run.
+  const unrunnable = await findUnrunnableAgents({
+    docClient: deps.docClient,
+    definition: workflow.definition,
+    orgName: app.orgId ?? workflow.orgId,
+  });
+  if (unrunnable.length > 0) {
+    console.warn("app-invoke-handler: start refused, agents cannot run", {
+      correlationId,
+      appId,
+      workflowId,
+      agents: unrunnable.map((a) => ({ agentId: a.agentId, needs: a.needs })),
+    });
+    await deps.docClient.send(
+      new PutCommand({
+        TableName: deps.executionsTable,
+        Item: {
+          ...execution,
+          status: "failed",
+          failedAt: now,
+          error: describeUnrunnableAgents(unrunnable),
+        },
+      }),
+    );
+    return;
+  }
 
   await deps.docClient.send(
     new PutCommand({

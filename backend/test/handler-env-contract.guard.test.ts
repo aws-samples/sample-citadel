@@ -572,7 +572,15 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
     "ROLE_GATE_PARAMETER",
     "ENVIRONMENT",
   ]),
-  "execution-resolver": new Set(["PROJECTS_TABLE"]),
+  // The workflow start pre-flight (CIT-863) reads the governance mode through
+  // utils/governance-flag.ts: `process.env.GOVERNANCE_FLAG_CACHE_TTL_SECONDS`
+  // is an overridable TTL tunable with a hardcoded 60s default when unset. The
+  // SSM parameters and ORGANIZATIONS_TABLE it also reads are granted and set.
+  "execution-resolver": new Set([
+    "PROJECTS_TABLE",
+    "GOVERNANCE_FLAG_CACHE_TTL_SECONDS",
+  ]),
+  "app-invoke-handler": new Set(["GOVERNANCE_FLAG_CACHE_TTL_SECONDS"]),
   // logger.ts: `process.env.LOG_LEVEL || "INFO"` — defaults when unset.
   // Every handler transitively imports the shared logger; listing the ones
   // observed here keeps the allowlist precise rather than global.
