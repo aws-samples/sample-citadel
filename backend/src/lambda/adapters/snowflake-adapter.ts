@@ -17,6 +17,8 @@ import {
 } from "./errors";
 import { SdkError } from "./sdk-types";
 import { emitUrlRefused } from "../../utils/url-safety";
+import { createGuardedAgentFactory } from "../../utils/guarded-agent";
+import { refuseSnowflakeRedirects } from "./sdk-egress";
 import {
   DestinationRefusedError,
   validateNamedDestination,
@@ -53,6 +55,11 @@ export function deriveSnowflakeHost(account: string): string {
 }
 
 async function getSnowflakeSDK(): Promise<typeof import("snowflake-sdk")> {
+  // CIT-859: snowflake-sdk 3.5.0 detects its platform when it is first
+  // loaded, with sockets to 169.254.169.254 and metadata.google.internal and
+  // an STS call, outside the guarded agent. The SDK reads this switch at that
+  // moment, so it is set before the import. An operator's own value is kept.
+  process.env.SNOWFLAKE_DISABLE_PLATFORM_DETECTION ??= "true";
   try {
     return await import("snowflake-sdk");
   } catch {
@@ -161,6 +168,7 @@ export class SnowflakeAdapter implements ConnectorAdapter {
 
     // CIT-858: the SDK derives its host from the identifier. Accept only an
     // identifier that cannot change the host, then validate the derived host.
+    let host: string;
     try {
       const account = config.accountIdentifier;
       if (
@@ -170,11 +178,13 @@ export class SnowflakeAdapter implements ConnectorAdapter {
       ) {
         throw new DestinationRefusedError("account identifier format");
       }
-      await validateNamedDestination(
-        deriveSnowflakeHost(account),
-        SNOWFLAKE_PORT,
-        { lookup: this._dnsLookup, allowlist: this._allowlist },
-      );
+      host = (
+        await validateNamedDestination(
+          deriveSnowflakeHost(account),
+          SNOWFLAKE_PORT,
+          { lookup: this._dnsLookup, allowlist: this._allowlist },
+        )
+      ).host;
     } catch (error) {
       if (error instanceof DestinationRefusedError) {
         emitUrlRefused("snowflake-adapter");
@@ -190,16 +200,45 @@ export class SnowflakeAdapter implements ConnectorAdapter {
       throw error;
     }
 
+    // CIT-859: the SDK resolves the name again when it connects and follows
+    // redirects. Every request goes through an agent that connects to the one
+    // validated host, to an address the guard judged at that moment, and a
+    // redirect is refused.
+    const egress = createGuardedAgentFactory({
+      allowedHost: host,
+      port: SNOWFLAKE_PORT,
+      lookup: this._dnsLookup,
+      allowlist: this._allowlist,
+      onRefused: (reason) => {
+        emitUrlRefused("snowflake-adapter");
+        console.warn(
+          JSON.stringify({
+            event: "datastore-destination-refused",
+            kind: this.kind,
+            stage: "connect",
+            reason,
+          }),
+        );
+      },
+    });
+    let releaseRedirects: (() => void) | undefined;
     try {
+      releaseRedirects = refuseSnowflakeRedirects();
       const snowflake = await getSnowflakeSDK();
-      const connection = snowflake.createConnection({
+      // `agentClass` is in the SDK's connection config but not in its
+      // ConnectionOptions type.
+      const options = {
         account: config.accountIdentifier as string,
         username,
         password,
         warehouse: config.warehouse as string,
         database: config.database as string,
         schema: config.schema as string | undefined,
-      });
+        agentClass: egress.agentClass,
+      };
+      const connection = snowflake.createConnection(
+        options as Parameters<typeof snowflake.createConnection>[0],
+      );
 
       await new Promise<void>((resolve, reject) => {
         connection.connect((err) => {
@@ -207,6 +246,13 @@ export class SnowflakeAdapter implements ConnectorAdapter {
           else resolve();
         });
       });
+
+      // A connection that never asked for an agent was not covered by the
+      // guard: the SDK has stopped honouring `agentClass`. Report it instead
+      // of trusting the result.
+      if (egress.handedOut() === 0) {
+        throw new Error("snowflake-sdk did not use the guarded agent");
+      }
 
       connection.destroy((err) => {
         if (err) console.error("Error destroying Snowflake connection:", err);
@@ -236,6 +282,9 @@ export class SnowflakeAdapter implements ConnectorAdapter {
       // log; the caller gets one fixed message (CIT-858).
       console.error("Snowflake connection test failed:", err.message);
       throw new ConnectionError(UNREACHABLE_MESSAGE, true, err);
+    } finally {
+      releaseRedirects?.();
+      egress.destroy();
     }
   }
 

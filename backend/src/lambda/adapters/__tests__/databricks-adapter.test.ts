@@ -13,10 +13,13 @@ const mockConnect = jest.fn();
 const mockClose = jest.fn();
 
 jest.mock("@databricks/sql", () => ({
-  DBSQLClient: jest.fn().mockImplementation(() => ({
-    connect: mockConnect,
-    close: mockClose,
-  })),
+  DBSQLClient: jest.fn().mockImplementation(() =>
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require("./helpers/sdk-mock-shapes").fakeDatabricksClient(
+      mockConnect,
+      mockClose,
+    ),
+  ),
 }));
 
 describe("DatabricksAdapter", () => {

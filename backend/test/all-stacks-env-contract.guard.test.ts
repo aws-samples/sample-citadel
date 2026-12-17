@@ -147,6 +147,12 @@ const KNOWN_GAPS: Classified[] = [
   ...classify(
     "*",
     "*",
+    "SNOWFLAKE_DISABLE_PLATFORM_DETECTION",
+    'lambda/adapters/snowflake-adapter.ts sets it to "true" itself before it loads snowflake-sdk (CIT-859) and keeps a value an operator set; the SDK\'s platform probing is then off with no CDK setting.',
+  ),
+  ...classify(
+    "*",
+    "*",
     "COMMIT_SHA",
     "Replay envelope reports producerCommit null when no build SHA is supplied (`|| null`).",
   ),

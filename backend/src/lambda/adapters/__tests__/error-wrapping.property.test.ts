@@ -176,20 +176,26 @@ jest.mock("@aws-sdk/client-sts", () => ({
 // Snowflake SDK mock
 const mockSnowflakeConnect = jest.fn();
 jest.mock("snowflake-sdk", () => ({
-  createConnection: () => ({
-    connect: mockSnowflakeConnect,
-    destroy: jest.fn(),
-  }),
+  createConnection: (...args: unknown[]) =>
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require("./helpers/sdk-mock-shapes").fakeSnowflakeConnection(
+      mockSnowflakeConnect,
+      jest.fn(),
+      args[0],
+    ),
 }));
 
 // Databricks SDK mock
 const mockDatabricksConnect = jest.fn();
 const mockDatabricksClose = jest.fn();
 jest.mock("@databricks/sql", () => ({
-  DBSQLClient: jest.fn().mockImplementation(() => ({
-    connect: mockDatabricksConnect,
-    close: mockDatabricksClose,
-  })),
+  DBSQLClient: jest.fn().mockImplementation(() =>
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require("./helpers/sdk-mock-shapes").fakeDatabricksClient(
+      mockDatabricksConnect,
+      mockDatabricksClose,
+    ),
+  ),
 }));
 
 // --- Arbitraries ---

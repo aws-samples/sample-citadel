@@ -18,6 +18,10 @@ import {
 import { SdkError } from "./sdk-types";
 import { emitUrlRefused } from "../../utils/url-safety";
 import {
+  guardDatabricksClient,
+  type GuardedDatabricksClient,
+} from "./sdk-egress";
+import {
   DestinationRefusedError,
   validateNamedDestination,
   type DnsLookupFn,
@@ -166,9 +170,21 @@ export class DatabricksAdapter implements ConnectorAdapter {
     }
 
     let client: InstanceType<DBSQLClientCtor> | undefined;
+    let egress: GuardedDatabricksClient | undefined;
     try {
       const DBSQLClient = await getDatabricksSQL();
       client = new DBSQLClient();
+      // CIT-859: the driver resolves the name again when it connects and
+      // follows redirects. Every socket it opens goes to the one validated
+      // host, to an address the guard judged at that moment, and a redirect
+      // is an error.
+      egress = guardDatabricksClient(client, {
+        allowedHost: host,
+        port: DATABRICKS_PORT,
+        lookup: this._dnsLookup,
+        allowlist: this._allowlist,
+        onRefused: (reason) => this.logConnectRefusal(reason),
+      });
       await client.connect({
         host,
         path: config.httpPath as string,
@@ -215,7 +231,22 @@ export class DatabricksAdapter implements ConnectorAdapter {
       // server log; the caller gets one fixed message (CIT-858).
       console.error("Databricks connection test failed:", err.message);
       throw new ConnectionError(UNREACHABLE_MESSAGE, true, err);
+    } finally {
+      egress?.destroy();
     }
+  }
+
+  /** A refusal at connect time: same signal as a refusal before the SDK. */
+  private logConnectRefusal(reason: string): void {
+    emitUrlRefused("databricks-adapter");
+    console.warn(
+      JSON.stringify({
+        event: "datastore-destination-refused",
+        kind: this.kind,
+        stage: "connect",
+        reason,
+      }),
+    );
   }
 
   /**

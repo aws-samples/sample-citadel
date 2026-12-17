@@ -68,16 +68,24 @@ const mockSnowflakeCreateConnection = jest.fn();
 jest.mock("snowflake-sdk", () => ({
   createConnection: (...args: unknown[]) => {
     mockSnowflakeCreateConnection(...args);
-    return { connect: mockSnowflakeConnect, destroy: jest.fn() };
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require("../adapters/__tests__/helpers/sdk-mock-shapes").fakeSnowflakeConnection(
+      mockSnowflakeConnect,
+      jest.fn(),
+      args[0],
+    );
   },
 }));
 
 const mockDatabricksConnect = jest.fn();
 jest.mock("@databricks/sql", () => ({
-  DBSQLClient: jest.fn().mockImplementation(() => ({
-    connect: mockDatabricksConnect,
-    close: jest.fn().mockResolvedValue(undefined),
-  })),
+  DBSQLClient: jest.fn().mockImplementation(() =>
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require("../adapters/__tests__/helpers/sdk-mock-shapes").fakeDatabricksClient(
+      mockDatabricksConnect,
+      jest.fn().mockResolvedValue(undefined),
+    ),
+  ),
 }));
 
 const mockPolicyManager = {
