@@ -609,11 +609,16 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
   // lookup). The datastore resolver only ever calls
   // assertWriteAllowed("datastore", ...), which enters neither branch
   // (unused-sibling attribution, as for workflow-resolver above).
+  //
+  // lambda/adapters/snowflake-adapter.ts sets SNOWFLAKE_DISABLE_PLATFORM_DETECTION
+  // to "true" itself before it loads snowflake-sdk (CIT-859) and keeps a value
+  // an operator set, so the read is a default, not a missing setting.
   "datastore-resolver": new Set([
     "GOVERNANCE_FLAG_CACHE_TTL_SECONDS",
     "EXTERNAL_ID_LEGACY_CUTOFF",
     "PROJECTS_TABLE",
     "REGISTRY_ID",
+    "SNOWFLAKE_DISABLE_PLATFORM_DETECTION",
   ]),
   // gateway-registration-handler.ts DOES call buildLambdaTargetPayload /
   // buildSmithyTargetPayload / buildMCPServerTargetPayload, each of which

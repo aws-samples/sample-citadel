@@ -14,16 +14,24 @@ const mockSfDestroy = jest.fn();
 const mockSfCreate = jest.fn();
 
 jest.mock("@databricks/sql", () => ({
-  DBSQLClient: jest.fn().mockImplementation(() => ({
-    connect: mockDbxConnect,
-    close: mockDbxClose,
-  })),
+  DBSQLClient: jest.fn().mockImplementation(() =>
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require("./helpers/sdk-mock-shapes").fakeDatabricksClient(
+      mockDbxConnect,
+      mockDbxClose,
+    ),
+  ),
 }));
 
 jest.mock("snowflake-sdk", () => ({
   createConnection: (...args: unknown[]) => {
     mockSfCreate(...args);
-    return { connect: mockSfConnect, destroy: mockSfDestroy };
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require("./helpers/sdk-mock-shapes").fakeSnowflakeConnection(
+      mockSfConnect,
+      mockSfDestroy,
+      args[0],
+    );
   },
 }));
 

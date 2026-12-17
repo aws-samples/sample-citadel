@@ -17,7 +17,12 @@ const mockCreateConnection = jest.fn();
 jest.mock("snowflake-sdk", () => ({
   createConnection: (...args: unknown[]) => {
     mockCreateConnection(...args);
-    return { connect: mockConnect, destroy: mockDestroy };
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require("./helpers/sdk-mock-shapes").fakeSnowflakeConnection(
+      mockConnect,
+      mockDestroy,
+      args[0],
+    );
   },
 }));
 
