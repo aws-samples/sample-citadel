@@ -223,6 +223,10 @@ describe("registry-approval ledger row for a createAgentConfig-shaped record (CI
   it("does not take the organisation from the caller's input", async () => {
     seedConfigRecord(CONFIG_DESCRIPTOR);
 
+    // CIT-856 (changed deliberately): a status change that also carries an
+    // orgId is not a platform decision, so on an agent or tool record
+    // updateApp now refuses it as a non-app before the preflight's
+    // "orgId cannot be changed" check. It is still refused with no write.
     await expect(
       invokeHandler(
         adminEvent({
@@ -231,7 +235,7 @@ describe("registry-approval ledger row for a createAgentConfig-shaped record (CI
           orgId: "org-attacker",
         }),
       ),
-    ).rejects.toThrow(/orgId cannot be changed/);
+    ).rejects.toThrow(/App not found/);
 
     expect(await storedStatus()).toBe("PENDING_APPROVAL");
     expect(mockWriteAuditRow).not.toHaveBeenCalled();

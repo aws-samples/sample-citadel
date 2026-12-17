@@ -62,6 +62,7 @@ import { assertProjectAccess } from "./project-access";
 import { getRoleGateMode, ROLE_GATE_METRIC_NAMESPACE } from "./role-gate-mode";
 import { callerMeetsAppRole, readAppManifest } from "./app-manifest-access";
 import { RegistryService } from "../services/registry-service";
+import { resolveKind } from "./citadel-kind";
 
 export type WriteKind =
   "project" | "workflow" | "tool" | "datastore" | "conversation";
@@ -169,27 +170,33 @@ async function evaluateProject(
  * A platform admin's write to an app skips the app's ACL, so the app's
  * organisation is not known there. Read the record, refuse a write on another
  * organisation's app (CIT-657 PR 6: confined to the admin's own organisation,
- * staged by the role-gate mode) and audit the use. Returns true when the write
- * must be refused. A record that cannot be read has no known organisation, so
- * strict refuses it; a missing record has nothing to confine. Never throws.
+ * staged by the role-gate mode) and audit the use. Returns `"other_org"` when
+ * the write must be refused for that reason, `"not_an_app"` when the record is
+ * an agent or a tool (CIT-856: its manifest, and so its organisation, is
+ * caller-written and names no app; the caller denies it like any other app
+ * denial: staged by the role-gate mode in evaluateWorkflow, never staged in
+ * assertAppOwner), and null when the write may go on. A record that cannot be read has no known
+ * organisation, so strict refuses it; a missing record has nothing to
+ * confine. Never throws.
  */
 async function confineAdminAppWrite(
   event: unknown,
   site: string,
   appId: string,
-): Promise<boolean> {
+): Promise<"other_org" | "not_an_app" | null> {
   let orgId: unknown;
   try {
     const record = await getRegistryService().getResource("agent", appId);
+    if (record && resolveKind(record) !== "app") return "not_an_app";
     orgId = record ? readAppManifest(record).orgId : undefined;
   } catch (err) {
     console.error("write-gate: admin app lookup failed", { appId, err });
     orgId = UNREADABLE_TARGET_ORG;
   }
-  if (await adminWriteRefused(event, site, orgId)) return true;
+  if (await adminWriteRefused(event, site, orgId)) return "other_org";
   if (orgId !== UNREADABLE_TARGET_ORG)
     auditCrossOrg(event, site, "write", orgId);
-  return false;
+  return null;
 }
 
 async function evaluateWorkflow(
@@ -203,11 +210,18 @@ async function evaluateWorkflow(
     return checkPermission(event, permission, `${row.action} a workflow`);
   }
   if (isAdminFromEvent(event)) {
-    return (await confineAdminAppWrite(
+    const confined = await confineAdminAppWrite(
       event,
       "write-gate#evaluateWorkflow",
       row.appId,
-    ))
+    );
+    if (confined === "not_an_app") {
+      return {
+        reason: "app_not_found",
+        error: new Error(`Access denied: app ${row.appId} not found`),
+      };
+    }
+    return confined
       ? {
           reason: "platform_admin_other_organisation",
           error: new Error(
@@ -224,7 +238,11 @@ async function evaluateWorkflow(
   });
   try {
     const record = await getRegistryService().getResource("agent", appId);
-    if (!record) return denyApp("app_not_found");
+    // Kind guard (CIT-856): an agent or tool record's manifest is
+    // caller-written, so its `access` map is no app ACL.
+    if (!record || resolveKind(record) !== "app") {
+      return denyApp("app_not_found");
+    }
     const callerId = createAuthContext(event).userId;
     const callerOrgId = await extractOrgFromEvent(event);
     return callerMeetsAppRole(
@@ -255,7 +273,15 @@ export async function assertAppOwner(
   event: unknown,
 ): Promise<void> {
   if (isAdminFromEvent(event)) {
-    if (await confineAdminAppWrite(event, "write-gate#assertAppOwner", appId)) {
+    const confined = await confineAdminAppWrite(
+      event,
+      "write-gate#assertAppOwner",
+      appId,
+    );
+    if (confined === "not_an_app") {
+      throw new Error(`Access denied: app ${appId} not found`);
+    }
+    if (confined) {
       throw new Error(
         `Access denied: app ${appId} belongs to another organization`,
       );
@@ -268,7 +294,8 @@ export async function assertAppOwner(
   let allowed = false;
   try {
     const record = await getRegistryService().getResource("agent", appId);
-    if (record) {
+    // Kind guard (CIT-856): see evaluateWorkflow's app ACL read.
+    if (record && resolveKind(record) === "app") {
       allowed = callerMeetsAppRole(
         readAppManifest(record),
         createAuthContext(event).userId,

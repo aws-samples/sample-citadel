@@ -185,6 +185,16 @@ organisation, and a record without one is refused before any write. An app
 record keeps the CIT-770 order: the manifest's `orgId` first, then the
 descriptor's.
 
+The same guard covers the remaining readers of an app's manifest (CIT-856):
+`publishApp` and `unpublishApp` in `app-publish-handler.ts` (a record that is
+not an app answers `App not found`, before the owner gate and before anything
+is provisioned), `updateApp` for any request that is not a platform decision
+(refused before its gate and preflight read the manifest),
+`ensureAppAgentBindings`, and the three app ACL reads in `utils/write-gate.ts`:
+the workflow write's app ACL, `assertAppOwner` and the platform admin's
+organisation confinement. In the write gate a record that is not an app is
+denied for an admin as well, because its manifest names no app organisation.
+
 Not covered: a manifest stored before these changes is not repaired (the kind
 guard and the descriptor organisation neutralise it for the handlers above, but
 the stored value stays), and an unstamped legacy agent record whose manifest
