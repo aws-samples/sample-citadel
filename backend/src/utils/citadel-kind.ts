@@ -152,6 +152,60 @@ export function inferKindFromParsed(
   return "tool";
 }
 
+// ---------------------------------------------------------------------------
+// Reserved manifest keys (CIT-854, Continuum 01a281077d42)
+// ---------------------------------------------------------------------------
+
+/**
+ * Manifest keys the server alone may set. `orgId` is the tenant boundary
+ * `assertManifestAccess`/`readAppOrgId` read to authorize and audit a write;
+ * `access` grants roles (including 'owner') on the record; `createdBy` backs
+ * the implicit-creator-owner fallback; `status` and `decidedBy` are the
+ * app-approval decision fields. An agent-record manifest is caller-written
+ * (`publishAgentManifest`, `importAgent`) and is read by the app handlers
+ * whenever an architect gives a developer `owner` on an agent's manifest.access
+ * and that developer later calls an app mutator (`updateApp`,
+ * `grantAppAccess`, the API-key handlers) on the SAME record id — so a value
+ * an agent writer lets through here becomes a forged tenant boundary or an
+ * unearned role grant once read back as an app. Both writers must strip these
+ * keys from the caller-submitted manifest before it is stored.
+ */
+export const RESERVED_MANIFEST_KEYS: ReadonlySet<string> = new Set<string>([
+  "orgId",
+  "access",
+  "createdBy",
+  "status",
+  "decidedBy",
+]);
+
+/**
+ * Returns a shallow clone of `manifest` with every {@link RESERVED_MANIFEST_KEYS}
+ * entry removed. Non-object/array input returns `{}` (nothing legitimate to
+ * keep). Used at the two manifest writers that accept caller-supplied content
+ * (`publishAgentManifest` in agent-config-resolver.ts, `importAgent` in
+ * agent-import-resolver.ts) so a forged `orgId`/`access`/`createdBy` in the
+ * submitted manifest can never reach storage, regardless of which kind the
+ * record is read back as later.
+ */
+export function stripReservedManifestKeys(
+  manifest: unknown,
+): Record<string, unknown> {
+  if (
+    typeof manifest !== "object" ||
+    manifest === null ||
+    Array.isArray(manifest)
+  ) {
+    return {};
+  }
+  const clone: Record<string, unknown> = {
+    ...(manifest as Record<string, unknown>),
+  };
+  for (const key of RESERVED_MANIFEST_KEYS) {
+    delete clone[key];
+  }
+  return clone;
+}
+
 /**
  * Kind of an already-parsed descriptor: the explicit `citadelKind` stamp when
  * it is one of `agent` / `app` / `tool`, otherwise the shape inference

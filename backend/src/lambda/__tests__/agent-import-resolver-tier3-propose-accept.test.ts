@@ -666,6 +666,44 @@ describe("acceptProposedManifestTier3", () => {
     expect(mockUpdateResourceStatus).not.toHaveBeenCalled();
   });
 
+  it("CIT-854: strips the server-reserved keys from the promoted manifest and keeps the rest", async () => {
+    mockIsAdminFromEvent.mockReturnValue(true);
+    mockGetResource.mockResolvedValue(
+      draftRecordWithProposal({
+        manifest: {
+          name: "ProposedPayments",
+          version: "2.0.0",
+          skills: ["charge"],
+          orgId: "org-evil",
+          access: { "developer-1": { role: "owner" } },
+          createdBy: "developer-1",
+          status: "APPROVED",
+          decidedBy: "developer-1",
+        },
+      }),
+    );
+    mockUpdateResource.mockResolvedValue({
+      recordId: "rec-1",
+      name: "PaymentsAgent",
+      status: "DRAFT",
+    });
+
+    await acceptProposedManifestTier3("rec-1", adminEvent);
+
+    const update = mockUpdateResource.mock.calls[0][2] as Record<
+      string,
+      unknown
+    >;
+    const meta = JSON.parse(update.customMetadata as string);
+    expect(meta.manifest).toEqual({
+      name: "ProposedPayments",
+      version: "2.0.0",
+      skills: ["charge"],
+    });
+    // The record's own tenant stamp is untouched.
+    expect(meta.orgId).toBe(ORG);
+  });
+
   it("is idempotent: accepting an already-accepted proposal is a no-op returning the record", async () => {
     mockIsAdminFromEvent.mockReturnValue(true);
     mockGetResource.mockResolvedValue(

@@ -138,6 +138,59 @@ copied into it, and each update carries it forward (`updateToolConfig` writes it
 again on every update). A caller-supplied field such as `appId` therefore cannot
 change the kind of a stamped record.
 
+#### App-mutator kind guard (CIT-854)
+
+An agent record's manifest is caller-written
+(`publishAgentManifestRegistry`/`importAgent`), while an app record's manifest
+is written only by the app mutators in `registry-agent-record-resolver.ts`.
+Before CIT-854 only `getApp` and `deleteApp` checked `resolveKind(record) ===
+"app"` before acting; every other app mutator (`updateApp`'s non-decision
+path, `grantAppAccess`/`revokeAppAccess`, `setAppConfigSchema`/
+`setAppConfigValues`/`setAppAuthConfig`, `bindWorkflowToApp`/
+`unbindWorkflowFromApp`, the API-key handlers, `listAppAccessEntries`) gated
+only on the manifest's own `access` map (`assertManifestAccess`). Because
+agents, apps and tools share the registry's recordId space, an architect who
+could already write an agent's manifest (`publishAgentManifest`) could set
+`manifest.access = {<user>: {role: "owner"}}` on it and hand that user the
+app-mutator surface on the same record id — bypassing the agent resolver's
+own architect-only gate, CIT-774's draft-creator rule and the import
+activation gate.
+
+The fix adds the same `resolveKind(record) === "app"` guard, pre-lock and
+re-checked under the manifest lock, to `commitManifestMutation` and
+`runWorkflowBindingUnderLock` (the two functions every manifest-content
+mutation routes through) and individually to the handlers that read the
+manifest outside those two functions (`listAppApiKeys`,
+`listAppAccessEntries`, `getAppMetrics`, `createAppApiKey`,
+`revokeAppApiKey`, `rotateAppApiKey`). The guard deliberately does not run on
+`updateApp`'s decision-only short-circuit (approve/reject never calls
+`commitManifestMutation` — see `updateApp`'s source), because the approvals
+queue (`frontend/src/services/approvalsService.ts:102-127`) sends agent and
+tool decisions through the same `updateApp` mutation.
+
+The three manifest writers (`publishAgentManifestRegistry` in
+`agent-config-resolver.ts`, `importAgent` and `acceptProposedManifestTier3` in
+`agent-import-resolver.ts`) also strip `orgId`, `access`, `createdBy`, `status`
+and `decidedBy` from a caller-submitted manifest before storing it
+(`stripReservedManifestKeys`, `backend/src/utils/citadel-kind.ts`), so a
+manifest written from those paths can no longer carry a forged tenant boundary
+or role grant.
+
+A decision (approve or reject) on an agent or tool record takes its
+organisation from the server-stamped top-level descriptor `orgId` only
+(`decisionOrgIdOf` in `registry-agent-record-resolver.ts`), never from the
+caller-written `manifest.orgId`. The registry-approval ledger rows, the
+name-keyed agents-table row and the `app.status` event all carry that
+organisation, and a record without one is refused before any write. An app
+record keeps the CIT-770 order: the manifest's `orgId` first, then the
+descriptor's.
+
+Not covered: a manifest stored before these changes is not repaired (the kind
+guard and the descriptor organisation neutralise it for the handlers above, but
+the stored value stays), and an unstamped legacy agent record whose manifest
+holds `access`, `agentBindings` or `workflowIds` is inferred as an app by
+`inferKindFromParsed`, so the kind guard passes it.
+
 ## Status Lifecycle
 
 A `RegistryAgentRecord` moves through five governed approval states, plus

@@ -49,7 +49,7 @@ import {
 } from "../utils/auth-event";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { adminWriteRefused } from "../utils/platform-admin-confinement";
-import { resolveKind } from "../utils/citadel-kind";
+import { resolveKind, stripReservedManifestKeys } from "../utils/citadel-kind";
 import { callerMayReadRecordById } from "../utils/record-visibility";
 import { probeReachability } from "../utils/reachability-probe";
 import { v4 as uuidv4 } from "uuid";
@@ -1524,7 +1524,16 @@ export async function importAgent(
   } as unknown as AgentOrigin;
   // An imported agent always carries a manifest so Registry reads classify the
   // record as an agent (vs a tool). Fall back to {} when absent.
-  const manifest = isRecord(root.manifest) ? root.manifest : {};
+  // CIT-854 (Continuum 01a281077d42): strip server-reserved manifest keys
+  // (orgId, access, createdBy, status, decidedBy) from the caller-submitted
+  // manifest before it is stored — same rationale as publishAgentManifest's
+  // strip (agent-config-resolver.ts): this manifest is read back through the
+  // app mutators on the same registry recordId/kind space, so an unstripped
+  // `orgId`/`access` here becomes a forged tenant boundary or an unearned
+  // app-owner grant once the record is later read as an app.
+  const manifest = stripReservedManifestKeys(
+    isRecord(root.manifest) ? root.manifest : {},
+  );
   const categories = asStringArray(root.categories) ?? [];
   // CIT-042: format-validate tags unconditionally (decision ad393b11).
   const tags =
@@ -3468,7 +3477,10 @@ export async function acceptProposedManifestTier3(
   };
   const mergedMeta: AgentCustomMetadata = {
     ...meta,
-    manifest: proposed.manifest,
+    // CIT-854 (Continuum 01a281077d42): the third manifest writer. The
+    // sanitized proposal is still caller-influenced, so the server-reserved
+    // keys are stripped here as at publishAgentManifest and importAgent.
+    manifest: stripReservedManifestKeys(proposed.manifest),
     // reviewState='accepted' + reviewedBy/reviewedAt are first-class on
     // ProposedManifestMetadata now, so this assigns against the shared type
     // directly (no boundary cast). Behaviour is unchanged: status / state /

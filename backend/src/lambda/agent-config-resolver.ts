@@ -82,7 +82,11 @@ import {
 import { emitMetrics } from "../utils/emf";
 import { auditCrossOrg, foreignOrgs } from "../utils/platform-admin-audit";
 import { assumeInspectedAnalysisClient } from "../utils/cross-account-trust-guard";
-import { extractCitadelKind, resolveKind } from "../utils/citadel-kind";
+import {
+  extractCitadelKind,
+  resolveKind,
+  stripReservedManifestKeys,
+} from "../utils/citadel-kind";
 import {
   CloudWatchClient,
   PutMetricDataCommand,
@@ -2220,6 +2224,15 @@ export async function publishAgentManifestRegistry(
       `Manifest validation failed: ${validation.errors.join("; ")}`,
     );
   }
+
+  // CIT-854 (Continuum 01a281077d42): strip server-reserved manifest keys
+  // (orgId, access, createdBy, status, decidedBy) from the caller-submitted
+  // manifest before it is stored. This manifest is read back by the app
+  // mutators (updateApp, grantAppAccess, the API-key handlers) through the
+  // same registry recordId/kind space; an unstripped `orgId` or `access`
+  // entry here becomes a forged tenant boundary or an unearned app-owner
+  // grant once that record is later read as an app.
+  manifest = stripReservedManifestKeys(manifest) as unknown as RawAgentManifest;
 
   const registryService = getRegistryService();
 
