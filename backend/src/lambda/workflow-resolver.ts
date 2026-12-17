@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { summarizeAppSyncEvent } from "../utils/redact-auth";
 import { AppSyncResolverHandler, AppSyncResolverEvent } from "aws-lambda";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
@@ -614,6 +615,8 @@ async function updateWorkflow(
   expressionAttributeValues[":emptyList"] = [];
 
   let resetToDraft = false;
+  // What put a PUBLISHED workflow back to DRAFT, for the unpublish ledger row.
+  const resetCauses: string[] = [];
 
   if (input.name !== undefined) {
     updateExpression.push("#name = :name");
@@ -660,6 +663,7 @@ async function updateWorkflow(
         );
       }
       resetToDraft = true;
+      resetCauses.push("its definition changed");
       updateExpression.push("#status = :draftStatus");
       expressionAttributeValues[":draftStatus"] = "DRAFT";
     }
@@ -668,6 +672,23 @@ async function updateWorkflow(
     expressionAttributeValues[":definition"] = definition;
   }
   if (input.configuration !== undefined) {
+    // CIT-853: the configuration is runtime input too; see
+    // gateConfigurationChange for the rule.
+    const gate = await gateConfigurationChange(
+      existing,
+      input.configuration,
+      event,
+    );
+    if (gate.resetToDraft) {
+      resetCauses.push(
+        `its runtime configuration (${gate.runtimeKeys.join(", ")}) changed`,
+      );
+      if (!resetToDraft) {
+        resetToDraft = true;
+        updateExpression.push("#status = :draftStatus");
+        expressionAttributeValues[":draftStatus"] = "DRAFT";
+      }
+    }
     updateExpression.push("#configuration = :configuration");
     expressionAttributeNames["#configuration"] = "configuration";
     expressionAttributeValues[":configuration"] = toJsonString(
@@ -724,7 +745,7 @@ async function updateWorkflow(
         input.workflowId,
         existing.orgId,
         userId,
-        `Workflow ${input.workflowId} reset to DRAFT by ${userId}: its definition changed while PUBLISHED, so it must be published again`,
+        `Workflow ${input.workflowId} reset to DRAFT by ${userId}: ${resetCauses.join(" and ")} while PUBLISHED, so it must be published again`,
       );
     }
 
@@ -1052,6 +1073,28 @@ async function findInvalidNodeModelOverride(
 }
 
 /**
+ * Checks the workflow-level `modelOverride` (`configuration.modelOverride`,
+ * merged into every node's configuration at run time) against the enabled
+ * model catalog, as findInvalidNodeModelOverride does for a node. Returns a
+ * message, or null when there is none or it is acceptable. Catalog read
+ * failures throw unchanged (fail closed). Used at publish only; saving a
+ * changed value resets or gates the workflow first (gateConfigurationChange).
+ */
+async function findInvalidWorkflowModelOverride(
+  configuration: unknown,
+): Promise<string | null> {
+  const value = parseConfigurationObject(configuration).modelOverride;
+  if (typeof value !== "string" || value === "") return null;
+  try {
+    await assertEnabledCatalogModel(docClient, value);
+  } catch (error: unknown) {
+    if (!(error instanceof ModelCatalogValidationError)) throw error;
+    return `workflow configuration: ${error.message}`;
+  }
+  return null;
+}
+
+/**
  * Verifies that every node's agentId resolves to an existing agent in the
  * agents table AND that the agent belongs to the workflow's org or to the
  * shared 'All Organizations' sentinel.  This is the async companion to
@@ -1180,6 +1223,19 @@ export async function publishWorkflow(
     throw new Error(
       `Validation failed: ${invalidOverride}. ` +
         `Choose an enabled model for that node before publishing; the workflow remains DRAFT.`,
+    );
+  }
+
+  // CIT-853: the workflow-level modelOverride reaches every node (the step
+  // runner merges the workflow configuration into each node's), so it must
+  // reference an enabled catalog model at publish as a node's does.
+  const invalidWorkflowOverride = await findInvalidWorkflowModelOverride(
+    workflow.configuration,
+  );
+  if (invalidWorkflowOverride) {
+    throw new Error(
+      `Validation failed: ${invalidWorkflowOverride}. ` +
+        `Choose an enabled model for the workflow configuration before publishing; the workflow remains DRAFT.`,
     );
   }
 
@@ -1320,6 +1376,112 @@ async function recordUnpublish(
 }
 
 /**
+ * CIT-853: the keys of a workflow's `configuration` that change what a run
+ * does. startExecution and the public app invoke copy the configuration into
+ * the run snapshot and the step runner merges it into every node's
+ * configuration: the worker reads `modelOverride` and `systemPromptAddition`
+ * from it and the step runner reads `compensation`. Any other key is carried
+ * through untouched; the frontend writes `agentProperties` (Tool Bindings)
+ * and `integrations` through the same mutations.
+ */
+const RUNTIME_CONFIGURATION_KEYS: ReadonlySet<string> = new Set([
+  "modelOverride",
+  "systemPromptAddition",
+  "compensation",
+]);
+
+/**
+ * The worker skips a `systemPromptAddition` longer than this
+ * (WORKER_MAX_PROMPT_ADDITION_CHARS, default 4000; the UI's
+ * MAX_SYSTEM_PROMPT_ADDITION_CHARS mirrors it). Refusing it at save tells the
+ * author instead of silently running without it.
+ */
+const MAX_SYSTEM_PROMPT_ADDITION_CHARS = 4000;
+
+/** A configuration as a plain object; anything else (or bad JSON) is `{}`. */
+function parseConfigurationObject(value: unknown): Record<string, unknown> {
+  let parsed = value;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return {};
+    }
+  }
+  return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : {};
+}
+
+/**
+ * The rule for a write of the workflow-level configuration (CIT-853), the
+ * counterpart of the definition rule in updateWorkflow (CIT-588), split by key.
+ * Only keys whose value changed count; a save that repeats the stored values
+ * is not a change.
+ *
+ *  - A changed runtime key (RUNTIME_CONFIGURATION_KEYS) on a PUBLISHED workflow
+ *    is refused while the bound app is PUBLISHED, else the workflow goes back
+ *    to DRAFT in the same conditional write (`resetToDraft`) and the caller
+ *    ledgers the unpublish. It has to be published again, and publishing
+ *    checks it (publishWorkflow reads the workflow-level `modelOverride`).
+ *  - A changed key that is not a runtime key (`agentProperties`, an unknown
+ *    key) needs the owner of the bound app when that app is PUBLISHED, as
+ *    publishWorkflow does (CIT-630). In every other case it is unchanged, so
+ *    Tool Bindings stay editable.
+ *  - A changed `systemPromptAddition` over the worker's cap is refused at save,
+ *    whatever the status.
+ *
+ * Throws before anything is written. The status and version the decision was
+ * made from are the caller's to put in its write condition.
+ */
+async function gateConfigurationChange(
+  existing: { status?: unknown; appId?: unknown; configuration?: unknown },
+  nextConfiguration: unknown,
+  event: WorkflowResolverEvent,
+): Promise<{ resetToDraft: boolean; runtimeKeys: string[] }> {
+  const before = parseConfigurationObject(existing.configuration);
+  const after = parseConfigurationObject(nextConfiguration);
+  const changed = [
+    ...new Set([...Object.keys(before), ...Object.keys(after)]),
+  ].filter((key) => !isDeepStrictEqual(before[key], after[key]));
+
+  const addition = after.systemPromptAddition;
+  if (
+    changed.includes("systemPromptAddition") &&
+    typeof addition === "string" &&
+    addition.length > MAX_SYSTEM_PROMPT_ADDITION_CHARS
+  ) {
+    throw new Error(
+      `Invalid workflow configuration: systemPromptAddition is ${addition.length} characters; the limit is ${MAX_SYSTEM_PROMPT_ADDITION_CHARS}`,
+    );
+  }
+
+  const runtimeKeys = changed.filter((key) =>
+    RUNTIME_CONFIGURATION_KEYS.has(key),
+  );
+  const otherKeys = changed.filter(
+    (key) => !RUNTIME_CONFIGURATION_KEYS.has(key),
+  );
+  const mustRepublish =
+    runtimeKeys.length > 0 && existing.status === "PUBLISHED";
+  if (!mustRepublish && otherKeys.length === 0) {
+    return { resetToDraft: false, runtimeKeys };
+  }
+
+  const publishedAppId = await publishedBoundAppId(existing);
+  if (mustRepublish && publishedAppId) {
+    throw new Error(
+      `Cannot change ${runtimeKeys.join(", ")} in the configuration of a published workflow: it is bound to app ${publishedAppId}, which is PUBLISHED. ` +
+        `Unpublish the app first.`,
+    );
+  }
+  if (otherKeys.length > 0 && publishedAppId) {
+    await assertAppOwner(publishedAppId, event);
+  }
+  return { resetToDraft: mustRepublish, runtimeKeys };
+}
+
+/**
  * Moves a PUBLISHED workflow back to DRAFT so it can be edited or deleted
  * (deleteWorkflow refuses PUBLISHED). Same access and role-gate category as
  * publishWorkflow.
@@ -1439,6 +1601,11 @@ async function updateWorkflowConfiguration(
   // Shallow merge at top-level keys
   const merged = { ...existingConfig, ...newConfig };
 
+  // CIT-853: the configuration is runtime input too; see
+  // gateConfigurationChange for the rule. The write below is conditioned on
+  // the version and the status of the row this decision was made from.
+  const gate = await gateConfigurationChange(existing, merged, event);
+
   const now = new Date().toISOString();
 
   try {
@@ -1446,19 +1613,24 @@ async function updateWorkflowConfiguration(
       new UpdateCommand({
         TableName: WORKFLOWS_TABLE,
         Key: { workflowId },
-        UpdateExpression:
-          "SET #configuration = :configuration, #updatedAt = :updatedAt, #version = :nextVersion",
-        ConditionExpression: "version = :currentVersion",
+        UpdateExpression: `SET #configuration = :configuration, #updatedAt = :updatedAt, #version = :nextVersion${
+          gate.resetToDraft ? ", #status = :draftStatus" : ""
+        }`,
+        ConditionExpression:
+          "version = :currentVersion AND #status = :existingStatus",
         ExpressionAttributeNames: {
           "#configuration": "configuration",
           "#updatedAt": "updatedAt",
           "#version": "version",
+          "#status": "status",
         },
         ExpressionAttributeValues: {
           ":configuration": JSON.stringify(merged),
           ":updatedAt": now,
           ":nextVersion": version + 1,
           ":currentVersion": version,
+          ":existingStatus": existing.status,
+          ...(gate.resetToDraft ? { ":draftStatus": "DRAFT" } : {}),
         },
         ReturnValues: "ALL_NEW",
       }),
@@ -1471,6 +1643,15 @@ async function updateWorkflowConfiguration(
       changes: { configuration: merged },
       orgId: existing.orgId,
     });
+
+    if (gate.resetToDraft) {
+      await recordUnpublish(
+        workflowId,
+        existing.orgId,
+        userId,
+        `Workflow ${workflowId} reset to DRAFT by ${userId}: its runtime configuration (${gate.runtimeKeys.join(", ")}) changed while PUBLISHED, so it must be published again`,
+      );
+    }
 
     return result.Attributes;
   } catch (error: unknown) {
