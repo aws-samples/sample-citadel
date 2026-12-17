@@ -1,4 +1,3 @@
-import * as net from "net";
 import {
   ConnectorAdapter,
   ConnectorCategory,
@@ -10,69 +9,30 @@ import {
   MetricsResult,
 } from "../../adapters/base";
 import { ProvisioningError, ConnectionError } from "./errors";
-import { SdkError } from "./sdk-types";
 import {
-  classifyIp,
   parsePublicHttpsUrl,
-  resolveAndPin,
   UrlRejectedError,
   emitUrlRefused,
-  type DnsLookupFn,
-  type PinnedEndpoint,
 } from "../../utils/url-safety";
+import {
+  DestinationRefusedError,
+  parseMongoUri,
+  probeTcp,
+  validateDestination,
+  validateMongoUri,
+  type DnsLookupFn,
+  type EgressAllowlist,
+  type SrvLookupFn,
+  type ValidatedDestination,
+} from "../../utils/destination-guard";
 
-/**
- * CIT-300: resolve a hostname to public IPs and return the first pinned
- * address. Refuses private, link-local, loopback, and metadata IPs.
- *
- * @throws {UrlRejectedError} if the host resolves to any non-public address.
- */
-async function resolvePublicHost(
-  host: string,
-  lookup?: DnsLookupFn,
-): Promise<PinnedEndpoint> {
-  // If host is already a literal IP, classify directly.
-  if (net.isIPv4(host) || net.isIPv6(host)) {
-    const cls = classifyIp(host);
-    if (cls !== "public") {
-      throw new UrlRejectedError(`literal IP is ${cls}`);
-    }
-    return { ip: host, servername: host, host };
-  }
+/** Budget for validating a destination and connecting to it, in ms. */
+const CONNECT_BUDGET_MS = 5000;
+/** Longest stretch of the caller's own host text echoed in a message. */
+const MAX_ECHOED_HOST = 100;
 
-  // Construct a synthetic HTTPS URL so we can reuse resolveAndPin.
-  const syntheticUrl = new URL(`https://${host}`);
-  return resolveAndPin(syntheticUrl, { lookup });
-}
-
-/**
- * TCP reachability check connecting to a **pinned** IP address.
- * The caller must resolve the host through {@link resolvePublicHost} first;
- * this function never does its own DNS lookup.
- */
-function tcpCheckPinned(
-  ip: string,
-  port: number,
-  timeoutMs: number,
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = new net.Socket();
-    socket.setTimeout(timeoutMs);
-    socket.once("connect", () => {
-      socket.destroy();
-      resolve(true);
-    });
-    socket.once("timeout", () => {
-      socket.destroy();
-      resolve(false);
-    });
-    socket.once("error", () => {
-      socket.destroy();
-      resolve(false);
-    });
-    socket.connect(port, ip);
-  });
-}
+const shown = (value: unknown): string =>
+  String(value).slice(0, MAX_ECHOED_HOST);
 
 interface ExternalAuth {
   method: AuthenticationMethod;
@@ -132,6 +92,10 @@ export class ExternalDatabaseAdapter implements ConnectorAdapter {
 
   /** Injectable DNS lookup for testing. */
   _dnsLookup?: DnsLookupFn;
+  /** Injectable SRV lookup for testing. */
+  _srvLookup?: SrvLookupFn;
+  /** Injectable allowlist for testing; default is DATASTORE_EGRESS_ALLOWLIST. */
+  _allowlist?: EgressAllowlist;
 
   constructor(private kind: string) {
     const auth = EXTERNAL_AUTH[kind] ?? UNSUPPORTED_KIND_AUTH;
@@ -221,55 +185,86 @@ export class ExternalDatabaseAdapter implements ConnectorAdapter {
   }
 
   /**
-   * CIT-300: resolve and pin the host, then TCP-check the pinned IP.
-   * Refuses private/link-local/metadata addresses.
+   * CIT-300, CIT-858: validate the destination, then TCP-check the address
+   * that was validated. No socket opens before the validator returns, the name
+   * is looked up once, and the connect goes to that address, never to the
+   * name. A refusal and an unreachable host look the same to the caller.
    */
-  private async safeTcpCheck(
-    host: string,
-    port: number,
-    timeoutMs: number,
-  ): Promise<boolean> {
-    try {
-      const pinned = await resolvePublicHost(host, this._dnsLookup);
-      return tcpCheckPinned(pinned.ip, port, timeoutMs);
-    } catch (error) {
-      if (error instanceof UrlRejectedError) {
-        emitUrlRefused("external-adapter");
-        return false;
+  private async checkDestination(
+    validate: () => Promise<ValidatedDestination>,
+  ): Promise<ValidatedDestination | undefined> {
+    const deadline = Date.now() + CONNECT_BUDGET_MS;
+    let timer: NodeJS.Timeout | undefined;
+    const expired = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), CONNECT_BUDGET_MS);
+    });
+    const work = (async (): Promise<ValidatedDestination | undefined> => {
+      try {
+        const dest = await validate();
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return undefined;
+        return (await probeTcp(dest, remaining)) ? dest : undefined;
+      } catch (error) {
+        if (error instanceof DestinationRefusedError) {
+          emitUrlRefused("external-adapter");
+          console.warn(
+            JSON.stringify({
+              event: "datastore-destination-refused",
+              kind: this.kind,
+              reason: error.reason,
+            }),
+          );
+          return undefined;
+        }
+        throw error;
       }
-      throw error;
+    })();
+    // If the budget runs out first, a later failure of `work` must not become
+    // an unhandled rejection.
+    work.catch(() => undefined);
+    try {
+      return await Promise.race([work, expired]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
+  }
+
+  private destinationOptions() {
+    return {
+      lookup: this._dnsLookup,
+      allowlist: this._allowlist,
+    };
   }
 
   private async testMongoConnection(
     config: Record<string, unknown>,
     credentials?: Record<string, unknown>,
   ): Promise<ConnectionTestResult> {
+    const connStr = credentials?.connectionString ?? config.connectionString;
+    let label: string;
     try {
-      const connStr = (credentials?.connectionString ??
-        config.connectionString) as string;
-      const url = new URL(connStr);
-      const host = url.hostname;
-      const port = url.port ? parseInt(url.port, 10) : 27017;
-      const reachable = await this.safeTcpCheck(host, port, 5000);
-      if (reachable) {
-        return {
-          success: true,
-          message: `Successfully connected to MongoDB at ${host}:${port}`,
-          details: { host, port },
-        };
-      }
+      const { srv, hosts } = parseMongoUri(connStr);
+      const first = hosts[0];
+      label = srv
+        ? shown(first.host)
+        : `${shown(first.host)}:${first.port ?? 27017}`;
+    } catch {
+      return { success: false, message: "Invalid MongoDB connection string" };
+    }
+    const dest = await this.checkDestination(() =>
+      validateMongoUri(connStr, {
+        ...this.destinationOptions(),
+        srvLookup: this._srvLookup,
+      }),
+    );
+    if (dest) {
       return {
-        success: false,
-        message: `Failed to reach MongoDB at ${host}:${port}`,
-      };
-    } catch (error) {
-      const err = error as SdkError;
-      return {
-        success: false,
-        message: `Invalid MongoDB connection string: ${err.message}`,
+        success: true,
+        message: `Successfully connected to MongoDB at ${dest.host}:${dest.port}`,
+        details: { host: dest.host, port: dest.port },
       };
     }
+    return { success: false, message: `Failed to reach MongoDB at ${label}` };
   }
 
   private async testApiConnection(
@@ -306,17 +301,19 @@ export class ExternalDatabaseAdapter implements ConnectorAdapter {
         message: `Missing host or port for ${this.kind} connection`,
       };
     }
-    const reachable = await this.safeTcpCheck(host, port, 5000);
-    if (reachable) {
+    const dest = await this.checkDestination(() =>
+      validateDestination(host, port, this.destinationOptions()),
+    );
+    if (dest) {
       return {
         success: true,
-        message: `Successfully connected to ${this.kind} at ${host}:${port}`,
+        message: `Successfully connected to ${this.kind} at ${shown(host)}:${shown(port)}`,
         details: { host, port },
       };
     }
     return {
       success: false,
-      message: `Failed to reach ${this.kind} at ${host}:${port}`,
+      message: `Failed to reach ${this.kind} at ${shown(host)}:${shown(port)}`,
     };
   }
 }

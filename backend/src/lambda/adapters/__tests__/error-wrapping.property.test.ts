@@ -436,6 +436,8 @@ describe("Property 1: Adapter SDK error wrapping", () => {
   // Snowflake adapter — uses snowflake-sdk callback pattern
   it("SnowflakeAdapter.testConnection wraps SDK errors in DataStoreError with cause", async () => {
     const adapter = new SnowflakeAdapter();
+    // CIT-858: the derived host is validated before the SDK connects.
+    adapter._dnsLookup = async () => ["93.184.216.34"];
     const config = {
       accountIdentifier: "acct",
       warehouse: "WH",
@@ -467,6 +469,8 @@ describe("Property 1: Adapter SDK error wrapping", () => {
   // Databricks adapter — uses @databricks/sql async pattern
   it("DatabricksAdapter.testConnection wraps SDK errors in DataStoreError with cause", async () => {
     const adapter = new DatabricksAdapter();
+    // CIT-858: the host is validated before the driver connects.
+    adapter._dnsLookup = async () => ["93.184.216.34"];
     const config = {
       host: "h.databricks.com",
       httpPath: "/sql/1.0/warehouses/x",

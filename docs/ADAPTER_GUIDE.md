@@ -322,6 +322,7 @@ How the credentials travel:
 Rules for such an adapter:
 
 - `configuration.required` lists exactly the config fields `testConnection` reads. A required name the code never reads (Databricks once required `serverHostname` while the code read `host` and `httpPath`) makes the spec lie to every tool that reads it.
+- A host, port, URL or connection string that the caller supplies is validated by `backend/src/utils/destination-guard.ts` before anything connects or any credential is sent (CIT-858): `validateDestination` for a socket, `validateNamedDestination` for an SDK that connects by name, `validateMongoUri` for a connection string. Connect to the address the guard returns, never to the name. Return one fixed message for a refusal and for a failed connect, and keep SDK text in the server log. Inject `_dnsLookup` and `_allowlist` in tests, as `external-adapter-destination.test.ts` and `databricks-snowflake-destination.test.ts` do, so a test never resolves a real name. See [DATASTORES_INTEGRATIONS.md](DATASTORES_INTEGRATIONS.md#connection-test-destinations).
 - `provision()` throws `ProvisioningError`: the platform cannot create a Snowflake account or a Databricks workspace.
 - `getMetrics()` throws `DataStoreError` with code `METRICS_UNAVAILABLE` when the store reports no size or record count. Never return a made-up `0 MB`. The resolver keeps the store `CONNECTED` and records `Metrics unavailable: ...` in `errorMessage` (`datastore-resolver.ts`, `metricsErrorMessage`).
 - Reachability: `SNOWFLAKE` and `DATABRICKS` are in the GraphQL `DataStoreType` enum (`backend/src/schema/schema.graphql`) and in the create wizard (`frontend/src/components/CreateDataStoreWizard.tsx`), which sends `username`/`password` or `token` in the `credentials` bag. `S3_TABLES` and `SAGEMAKER_LAKEHOUSE` are registered but not in the enum, so a client cannot select them yet. `backend/test/datastore-type-enum-parity.guard.test.ts` fails when a registered adapter is neither in the enum nor listed as unreachable there.
@@ -504,3 +505,4 @@ lifecycle.validateTransition('CREATED', 'CONNECTED');
 - [ ] Add setup documentation to `docs/INTEGRATION_SETUP.md`
 - [ ] Grant CDK permissions if health monitor needs access
 - [ ] Verify `requiredPolicies()` returns resource-scoped ARNs (not wildcards) for connect policies
+- [ ] If the adapter connects to a host the caller supplies, validate it with `destination-guard.ts` before any connect (CIT-858)

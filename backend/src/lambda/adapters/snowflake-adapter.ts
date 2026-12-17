@@ -16,6 +16,41 @@ import {
   ValidationError,
 } from "./errors";
 import { SdkError } from "./sdk-types";
+import { emitUrlRefused } from "../../utils/url-safety";
+import {
+  DestinationRefusedError,
+  validateNamedDestination,
+  type DnsLookupFn,
+  type EgressAllowlist,
+} from "../../utils/destination-guard";
+
+/** The one message an unreachable or refused endpoint returns (CIT-858). */
+const UNREACHABLE_MESSAGE = "Could not reach the endpoint";
+const SNOWFLAKE_PORT = 443;
+/**
+ * The SDK's own rule for an account identifier (`isCorrectSubdomain` in
+ * snowflake-sdk), with the DNS name limit: word characters in dot or dash
+ * separated runs. No `:`, `/`, `@`, `?`, `#` or `%` can reach the host.
+ */
+const ACCOUNT_IDENTIFIER = /^\w+(?:[.-]\w+)*$/;
+const MAX_ACCOUNT_IDENTIFIER = 254;
+
+/**
+ * The host the SDK connects to for `account`, the way snowflake-sdk's
+ * `consolidateHostAndAccount` and `constructHostname` build it (snowflake-sdk
+ * 3.5.0): `<name>.snowflakecomputing.com`, with a region after the first dot
+ * inserted unless it is `us-west-2`, and `.cn` for a `cn-` region. The host
+ * that is validated must be the host that is connected to.
+ */
+export function deriveSnowflakeHost(account: string): string {
+  const dot = account.indexOf(".");
+  if (dot <= 0) return `${account}.snowflakecomputing.com`;
+  const name = account.slice(0, dot);
+  const region = account.slice(dot + 1);
+  if (region === "us-west-2") return `${name}.snowflakecomputing.com`;
+  if (/^cn-/i.test(region)) return `${name}.${region}.snowflakecomputing.cn`;
+  return `${name}.${region}.snowflakecomputing.com`;
+}
 
 async function getSnowflakeSDK(): Promise<typeof import("snowflake-sdk")> {
   try {
@@ -58,6 +93,11 @@ export class SnowflakeAdapter implements ConnectorAdapter {
     },
   };
   private readonly kind = "snowflake";
+
+  /** Injectable DNS lookup for testing. */
+  _dnsLookup?: DnsLookupFn;
+  /** Injectable allowlist for testing; default is DATASTORE_EGRESS_ALLOWLIST. */
+  _allowlist?: EgressAllowlist;
 
   requiredPolicies(
     _config: Record<string, unknown>,
@@ -119,6 +159,37 @@ export class SnowflakeAdapter implements ConnectorAdapter {
       );
     }
 
+    // CIT-858: the SDK derives its host from the identifier. Accept only an
+    // identifier that cannot change the host, then validate the derived host.
+    try {
+      const account = config.accountIdentifier;
+      if (
+        typeof account !== "string" ||
+        account.length > MAX_ACCOUNT_IDENTIFIER ||
+        !ACCOUNT_IDENTIFIER.test(account)
+      ) {
+        throw new DestinationRefusedError("account identifier format");
+      }
+      await validateNamedDestination(
+        deriveSnowflakeHost(account),
+        SNOWFLAKE_PORT,
+        { lookup: this._dnsLookup, allowlist: this._allowlist },
+      );
+    } catch (error) {
+      if (error instanceof DestinationRefusedError) {
+        emitUrlRefused("snowflake-adapter");
+        console.warn(
+          JSON.stringify({
+            event: "datastore-destination-refused",
+            kind: this.kind,
+            reason: error.reason,
+          }),
+        );
+        throw new ConnectionError(UNREACHABLE_MESSAGE);
+      }
+      throw error;
+    }
+
     try {
       const snowflake = await getSnowflakeSDK();
       const connection = snowflake.createConnection({
@@ -161,11 +232,10 @@ export class SnowflakeAdapter implements ConnectorAdapter {
           err,
         );
       }
-      throw new ConnectionError(
-        `Failed to connect to Snowflake account ${config.accountIdentifier}: ${err.message}`,
-        true,
-        err,
-      );
+      // The SDK's text can carry an address or a header. Keep it in the server
+      // log; the caller gets one fixed message (CIT-858).
+      console.error("Snowflake connection test failed:", err.message);
+      throw new ConnectionError(UNREACHABLE_MESSAGE, true, err);
     }
   }
 

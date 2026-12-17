@@ -101,6 +101,7 @@ jest.mock("uuid", () => ({ v4: jest.fn().mockReturnValue("test-uuid") }));
 process.env.DATASTORES_TABLE = "TestDataStoresTable";
 
 import { handler } from "../datastore-resolver";
+import { stubPublicDns } from "../adapters/__tests__/helpers/public-dns";
 
 type HandlerEvent = Parameters<typeof handler>[0];
 
@@ -166,6 +167,8 @@ describe.each([
   ({ type, config, credentials, sdkConnect, sdkWasGiven, expectedSdkArgs }) => {
     beforeEach(() => {
       jest.clearAllMocks();
+      // CIT-858: the destination is validated before the SDK is called.
+      stubPublicDns();
       mockSnowflakeConnect.mockImplementation((cb: (err: null) => void) =>
         cb(null),
       );

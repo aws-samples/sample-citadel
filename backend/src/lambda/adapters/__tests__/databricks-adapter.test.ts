@@ -31,6 +31,8 @@ describe("DatabricksAdapter", () => {
 
   beforeEach(() => {
     adapter = new DatabricksAdapter();
+    // CIT-858: the host is validated before the driver connects; answer public.
+    adapter._dnsLookup = async () => ["93.184.216.34"];
     mockConnect.mockReset();
     mockClose.mockReset();
   });

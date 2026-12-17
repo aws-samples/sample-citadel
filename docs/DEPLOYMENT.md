@@ -698,6 +698,21 @@ GitHub environment. Set the same value on every route that deploys the
 environment: a deploy or rollback with a different value changes the window for
 rows written afterwards.
 
+### Data-store egress allowlist (CIT-858)
+
+The data-store connection test (`createDataStore`, `connectDataStore`, `testDataStoreConnection` and the scheduled health monitor) refuses destinations that are not public. `DATASTORE_EGRESS_ALLOWLIST` lets an operator admit named private hosts or ranges. It is read at synth time and passed as an environment variable of the same name to the data store resolver and the health monitor, and to no other function. A tenant cannot set it.
+
+| Variable | Values | Default | Notes |
+|---|---|---|---|
+| `DATASTORE_EGRESS_ALLOWLIST` | JSON array of `{"host": "<dns name>", "ports": [<1-65535>, ...]}` or `{"cidr": "<address>/<bits>", "ports": [...]}` entries; at most 100 entries and 2000 characters | empty (public destinations only) | Anything that does not parse fails the synth with a message naming the setting. |
+
+- **What an entry admits.** A destination in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` or `fc00::/7` (except `fd00:ec2::254`), on a listed port. Loopback, link-local and instance metadata (`169.254.0.0/16`), multicast, reserved, documentation, benchmarking, NAT64, 6to4 and IPv4-mapped addresses are never admitted, whatever the list says.
+- **Matching.** A `host` entry matches the name exactly (case-folded, one trailing dot removed): no wildcard, substring, prefix or suffix. A `cidr` entry matches by prefix bits and its host bits must be zero.
+- **It is only useful with a network path.** The data store resolver and the health monitor are not in a VPC (`backend/lib/backend-stack.ts`, `services-stack.ts`), so a private address is not routable from them today. An entry matters after those functions are attached to a VPC.
+- **Change it** in `backend/.env`, in the shell, or as an environment variable on the GitHub deploy environment, and redeploy the backend and services stacks. The health monitor judges a stored store by the same list, so a store that was admitted goes to `ERROR` at its next probe if its entry is removed.
+
+Details of what is refused and why: [DATASTORES_INTEGRATIONS.md](DATASTORES_INTEGRATIONS.md#connection-test-destinations).
+
 ## CDK feature flags
 
 CDK changes some default behaviours behind feature flags. A flag that is not set in `backend/cdk.json` follows the legacy default of the installed `aws-cdk-lib`, and a new CDK release can add flags without anyone noticing. To keep the state explicit, every flag that was unset when this section was written is pinned in the `context` block of `backend/cdk.json` at the value it already had. Pinning does not change behaviour: synthesized templates are byte-identical before and after.

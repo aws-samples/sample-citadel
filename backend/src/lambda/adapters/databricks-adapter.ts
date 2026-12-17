@@ -16,6 +16,18 @@ import {
   ValidationError,
 } from "./errors";
 import { SdkError } from "./sdk-types";
+import { emitUrlRefused } from "../../utils/url-safety";
+import {
+  DestinationRefusedError,
+  validateNamedDestination,
+  type DnsLookupFn,
+  type EgressAllowlist,
+} from "../../utils/destination-guard";
+
+/** The one message an unreachable or refused endpoint returns (CIT-858). */
+const UNREACHABLE_MESSAGE = "Could not reach the endpoint";
+/** The port the driver connects to: the workspace's HTTPS port. */
+const DATABRICKS_PORT = 443;
 
 /** Constructor type of DBSQLClient, resolved from the module's type surface. */
 type DBSQLClientCtor = (typeof import("@databricks/sql"))["DBSQLClient"];
@@ -64,6 +76,11 @@ export class DatabricksAdapter implements ConnectorAdapter {
     },
   };
   private readonly kind = "databricks";
+
+  /** Injectable DNS lookup for testing. */
+  _dnsLookup?: DnsLookupFn;
+  /** Injectable allowlist for testing; default is DATASTORE_EGRESS_ALLOWLIST. */
+  _allowlist?: EgressAllowlist;
 
   requiredPolicies(
     _config: Record<string, unknown>,
@@ -123,12 +140,37 @@ export class DatabricksAdapter implements ConnectorAdapter {
       );
     }
 
+    // CIT-858: the host is caller-supplied and the token goes to it. Validate
+    // it before the driver opens a connection.
+    let host: string;
+    try {
+      host = (
+        await validateNamedDestination(config.host, DATABRICKS_PORT, {
+          lookup: this._dnsLookup,
+          allowlist: this._allowlist,
+        })
+      ).host;
+    } catch (error) {
+      if (error instanceof DestinationRefusedError) {
+        emitUrlRefused("databricks-adapter");
+        console.warn(
+          JSON.stringify({
+            event: "datastore-destination-refused",
+            kind: this.kind,
+            reason: error.reason,
+          }),
+        );
+        throw new ConnectionError(UNREACHABLE_MESSAGE);
+      }
+      throw error;
+    }
+
     let client: InstanceType<DBSQLClientCtor> | undefined;
     try {
       const DBSQLClient = await getDatabricksSQL();
       client = new DBSQLClient();
       await client.connect({
-        host: config.host as string,
+        host,
         path: config.httpPath as string,
         // v2: personal-access-token auth is now one of several authType variants;
         // state it explicitly rather than relying on the default.
@@ -143,9 +185,9 @@ export class DatabricksAdapter implements ConnectorAdapter {
 
       return {
         success: true,
-        message: `Successfully connected to Databricks workspace at ${config.host}`,
+        message: `Successfully connected to Databricks workspace at ${host}`,
         details: {
-          host: config.host,
+          host,
           httpPath: config.httpPath,
         },
       };
@@ -165,15 +207,14 @@ export class DatabricksAdapter implements ConnectorAdapter {
         err.message?.includes("authentication")
       ) {
         throw new PermissionError(
-          `Authentication failed for Databricks workspace at ${config.host}`,
+          `Authentication failed for Databricks workspace at ${host}`,
           err,
         );
       }
-      throw new ConnectionError(
-        `Failed to connect to Databricks workspace at ${config.host}: ${err.message}`,
-        true,
-        err,
-      );
+      // The driver's text can carry an address or a header. Keep it in the
+      // server log; the caller gets one fixed message (CIT-858).
+      console.error("Databricks connection test failed:", err.message);
+      throw new ConnectionError(UNREACHABLE_MESSAGE, true, err);
     }
   }
 
