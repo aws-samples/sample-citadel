@@ -65,10 +65,11 @@ Now the worker runs no agent code and never calls `prctl`. It invokes the **agen
 - Only the worker's role may invoke the runner (one managed policy on the worker role, exact function ARN, no resource policy for anyone else).
 - The event carries the request, the scoped credentials (or none, for `credentialMode: "none"`), the worker's environment **without any ambient AWS credential key**, the governance and configuration overrides, the agent module source, the governance snapshot and a flag that asks for the findings outbox. The worker's own credentials are never sent (`test_worker_agent_runner_dispatch.py` checks the serialised event for every ambient key, and runs the runner in a separate process to check that nothing of the worker's is in that process's environment, command line or, where the kernel permits, memory).
 - The runner builds the child's environment with `credential_guard.build_agent_credential_env` from its own environment with its role credentials removed, so the child holds the scoped credentials only. A request that sets an ambient credential key in the overrides is refused.
-- The runner keeps the per-invocation private directory, the stray-process sweep and the process-group kill that the worker used to keep (CIT-453), because the runner's execution environment is warm and shared between tenants in the same way.
+- The runner keeps the per-invocation private directory, the stray-process sweep and the process-group kill that the worker used to keep (CIT-453). Since CIT-852 they are a second layer: the first is that no process serves two runs (next item).
+- **One run per process (CIT-852).** A managed Python runtime keeps one process alive across invocations and parses every event in it. The three scoped credential strings of each run were copied into that process's heap (`_parse_event`, `_build_child_env`) and nothing zeroed them or ended the process, while the next tenant's agent child is a same-user child that can read `/proc/<ppid>/mem`. The runner now does not run under the runtime's own loop. `AWS_LAMBDA_EXEC_WRAPPER` points at `arbiter/workerWrapper/agent_runner_wrapper.sh`, which starts `agent_runner_bootstrap.py` with the runtime's interpreter in place of the runtime's loop. The bootstrap asks the Lambda Runtime API for one event, calls `agent_runner_host.handle_event`, posts the answer or the error and exits without asking for another event. The process that held one run's event is gone before the next run starts, so its heap cannot be read by another tenant's child. The configured handler `agent_runner_host.lambda_handler` refuses every event (`AgentRunnerNotIsolated`) and reads nothing from it: a deploy that does not start the bootstrap makes every run fail with that error and does not silently bring the shared process back (the event is still parsed once by the runtime in that case, so the failure is what to look for). `arbiter/workerWrapper/__tests__/test_agent_runner_bootstrap.py` runs the bootstrap against a local stand-in for the Runtime API (it never asks for a second event; a second process, scanned in its own memory, holds nothing of the first run's credentials, with a control that finds the second run's own) and `backend/test/arbiter-stack-agent-runner.test.ts` pins the wrapper variable and the executable bit. What the tests cannot show is how Lambda treats a runtime that exits after it has posted an answer; read it on dev after a deploy (see the pull request).
 - The answer is the same envelope as before (exit status, output, queued governance findings). The worker writes the findings to its own outbox file and drains them with its own role.
 
-What the change does not do: the runner's function has the default Lambda network (open egress, RR-17), a run now costs two function invocations and two cold starts, the invoke payload and the response are limited to about 5.5 MB (a larger request or answer fails the run with `AgentRunnerPayloadTooLarge` or an error from the runner), and the runner has no reserved concurrency (the cap is an owner decision).
+What the change does not do: the runner's function has the default Lambda network (open egress, RR-17), a run costs two function invocations and, since CIT-852, a start of a new runner process every time (a cold start, with the runner's init and the worker module import), the invoke payload and the response are limited to about 5.5 MB (a larger request or answer fails the run with `AgentRunnerPayloadTooLarge` or an error from the runner), and the runner has no reserved concurrency (the cap is an owner decision).
 
 ## Network access of agent code
 
@@ -132,7 +133,7 @@ payload = _build_agent_runner_payload(request, scoped_credentials, extra_env, cr
 result = _invoke_agent_runner(payload)   # synchronous Lambda invoke, never retried
 ```
 
-The runner (`agent_runner_host.lambda_handler`) writes the agent module and the governance snapshot into a private directory, builds the child environment (scoped credentials only) and starts the child:
+The runner (`agent_runner_bootstrap.py` calls `agent_runner_host.handle_event`, once per process) writes the agent module and the governance snapshot into a private directory, builds the child environment (scoped credentials only) and starts the child:
 
 ```python
 subprocess.Popen(
@@ -435,7 +436,9 @@ The helper imports only modules the validator allows in agent code, because agen
 | `backend/src/utils/policy-manager.ts` | PolicyManager (IAM role lifecycle) |
 | `backend/src/utils/policy-helpers.ts` | `computeAgentPolicies()` |
 | `arbiter/workerWrapper/index.py` | Python worker wrapper (invokes the agent runner function) |
-| `arbiter/workerWrapper/agent_runner_host.py` | Handler of the agent runner function (builds the child environment, spawns the child) |
+| `arbiter/workerWrapper/agent_runner_host.py` | `handle_event` of the agent runner function (builds the child environment, spawns the child); `lambda_handler` refuses |
+| `arbiter/workerWrapper/agent_runner_bootstrap.py` | Process of the agent runner function: serves one event through the Runtime API and exits (CIT-852) |
+| `arbiter/workerWrapper/agent_runner_wrapper.sh` | `AWS_LAMBDA_EXEC_WRAPPER` of the agent runner function: starts the bootstrap in place of the runtime's loop |
 | `arbiter/workerWrapper/agent_runner.py` | Child script (executes agent code) |
 | `backend/lib/arbiter-stack.ts` | CDK infrastructure for both Lambdas and the agent runner function |
 | `backend/src/lambda/__tests__/agent-credential-vender.test.ts` | Unit tests |

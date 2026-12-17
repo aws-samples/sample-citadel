@@ -573,6 +573,7 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 - Agent code raising or exceeding its 840 s limit.
 - A runner timeout (the function limit is 15 minutes) or a lost response.
 - A code regression in the runner host or the shared layer.
+- Every run fails at once with `AgentRunnerError ... AgentRunnerNotIsolated` in the worker's log (CIT-852): the function ran under the runtime's own loop, not the one-run bootstrap, and the host refuses to serve a second tenant in that process. Check the runner's configuration: `AWS_LAMBDA_EXEC_WRAPPER` must be `/var/task/agent_runner_wrapper.sh`, and the code package must hold `agent_runner_wrapper.sh` (executable) and `agent_runner_bootstrap.py`. A wrapper that does not recognise the runtime's start command logs `agent runner wrapper: unexpected runtime command` and the function fails to start; read the runtime command in the log and fix the wrapper. Do not remove the refusal in `agent_runner_host.lambda_handler` to get runs through: it is what keeps one tenant's credentials out of another tenant's reach.
 
 **Remediation.**
 

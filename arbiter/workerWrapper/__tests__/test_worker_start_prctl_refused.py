@@ -114,7 +114,7 @@ def test_agent_runner_function_starts_and_runs_a_child_when_prctl_is_refused(
         _import_fresh('index')  # the runner reuses the worker module's isolation helpers
         host = _import_fresh('agent_runner_host')
         with patch.object(host, 'AGENT_RUNNER_PATH', str(script)):
-            out = host.lambda_handler(event, None)
+            out = host.handle_event(event, None)
     finally:
         sys.modules.pop('index', None)
         sys.modules.pop('agent_runner_host', None)

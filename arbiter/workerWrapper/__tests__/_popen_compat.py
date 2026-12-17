@@ -3,7 +3,7 @@ child runs in the agent runner function (CIT-812).
 
 The worker no longer spawns the child. ``index.run_agent_in_subprocess`` sends
 the run to the runner function (``index._invoke_agent_runner``), whose handler
-(``agent_runner_host.lambda_handler``) spawns the child with
+(``agent_runner_host.handle_event``) spawns the child with
 ``subprocess.Popen``.
 
 ``patch_subprocess_run(return_value=..., side_effect=...)`` yields a
@@ -58,7 +58,7 @@ def patch_subprocess_run(return_value=None, side_effect=None, *, worker=None):
 
     def _invoke_runner(payload):
         try:
-            result = host.lambda_handler(json.loads(payload), None)
+            result = host.handle_event(json.loads(payload), None)
         except (host.AgentRunnerRequestError, host.AgentRunnerResponseTooLarge) as exc:
             raise index.AgentExecutionError('AgentRunnerError', str(exc)) from None
         return json.loads(json.dumps(result))
