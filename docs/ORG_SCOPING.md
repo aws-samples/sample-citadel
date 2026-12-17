@@ -83,8 +83,11 @@ The model is now:
   then mirrors the value onto `custom:organization`. If the row write fails,
   the attribute is not touched and the user is not signed out, so the two
   can never disagree in the dangerous direction (attribute says X, claim says
-  nothing). `listUsers` and the admin UI read the attribute; no authorization
-  path does. The two owner-org derivation callers (intake-orchestration and
+  nothing). No authorization path reads the attribute. `listUsers` and `getUser` decide whether a
+  user is in the caller's organisation from the target's membership row
+  (`GetItem` by `sub`, `ConsistentRead`) and return `organization` from that
+  row (CIT-855); a user with no row is in no organisation and only a platform
+  admin sees it. The two owner-org derivation callers (intake-orchestration and
   release resolvers) also read the membership table (`GetItem` by the owner's
   `sub` via `utils/org-membership.ts`); `lookupUserOrganization` is retired
   (CIT-216), so no derivation path reads the attribute via `AdminGetUser`.
