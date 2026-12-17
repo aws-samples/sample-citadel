@@ -27,6 +27,18 @@ keeps one tenant's files and processes from reaching the next one's.
 
 The event holds credentials. Nothing here logs it, and error text names fields,
 never values.
+
+One run per process (CIT-852). A managed Python runtime keeps one process alive
+across invocations and parses every event in it, so the scoped credentials of an
+earlier tenant's run stayed in that process's heap, in reach of the next
+tenant's agent child (``/proc/<ppid>/mem``). The function therefore does not run
+under the runtime's own loop: ``AWS_LAMBDA_EXEC_WRAPPER`` starts
+``agent_runner_bootstrap.py``, which asks the Runtime API for one event, calls
+``handle_event`` below, posts the answer and exits. The next run is served by a
+new process. ``lambda_handler`` stays as the name the
+function configuration points at, and refuses: if a deploy ever starts the
+runtime's own loop instead of the bootstrap, every run fails loudly with
+``AgentRunnerNotIsolated`` rather than silently bringing the shared process back.
 """
 from __future__ import annotations
 
@@ -73,6 +85,10 @@ class AgentRunnerRequestError(ValueError):
 
 class AgentRunnerResponseTooLarge(RuntimeError):
     """The child's output does not fit in a Lambda response."""
+
+
+class AgentRunnerNotIsolated(RuntimeError):
+    """The event reached a process that may serve more than one run (CIT-852)."""
 
 
 def _worker():
@@ -333,6 +349,21 @@ def _fit_response(result: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 def lambda_handler(event, context):
+    """Entry of the managed runtime's own loop. Always refuses (CIT-852).
+
+    The function runs under ``agent_runner_bootstrap``, which calls
+    :func:`handle_event` in a process that serves exactly one event. This name
+    is only what the function configuration points at. It is reached when the
+    runtime's own loop runs instead of the bootstrap, a process that would serve
+    several tenants one after the other, so it reads nothing from the event.
+    """
+    raise AgentRunnerNotIsolated(
+        'the agent runner must run under agent_runner_bootstrap (AWS_LAMBDA_EXEC_WRAPPER); '
+        'refusing to serve an event in a process that can serve another tenant')
+
+
+def handle_event(event, context):
+    """Run one agent child for one validated request. Called once per process."""
     run = _parse_event(event)
     worker = _worker()
     # Warm environment: nothing from an earlier invocation may still be

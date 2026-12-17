@@ -73,8 +73,9 @@ User request (via EventBridge or SQS)
   → Worker Wrapper (workerWrapper/index.py)
       → Loads agent config + tool configs from DynamoDB
       → Calls Credential Vender Lambda for scoped IAM credentials
-      → Invokes the agent runner function (agent_runner_host.py) with scoped creds;
-        its subprocess (agent_runner.py) runs the agent code
+      → Invokes the agent runner function with scoped creds; its bootstrap
+        (agent_runner_bootstrap.py) serves one event per process and exits, and its
+        subprocess (agent_runner.py) runs the agent code
       → Publishes completion event to EventBridge
   → Fabricator (fabricator/index.py)
       → Uses Bedrock to generate Python tool/agent code

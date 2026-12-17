@@ -209,6 +209,35 @@ export function buildStripLayerPackagesHook(): import("@aws-cdk/aws-lambda-pytho
   };
 }
 
+// ---------------------------------------------------------------------------
+// Agent runner: one run per process (CIT-852)
+// ---------------------------------------------------------------------------
+// The managed Python runtime keeps one process across invocations and parses
+// every event in it, so one tenant's scoped credentials stay in the heap that
+// the next tenant's agent child can read. The runner therefore starts through
+// AWS_LAMBDA_EXEC_WRAPPER: the wrapper replaces the runtime's loop with
+// agent_runner_bootstrap.py, which serves ONE event and exits (the next run is
+// served by a new process). The wrapper must be executable
+// in the deployed asset whatever the bundler does with file modes.
+const AGENT_RUNNER_WRAPPER_FILE = "agent_runner_wrapper.sh";
+const AGENT_RUNNER_WRAPPER_PATH = `/var/task/${AGENT_RUNNER_WRAPPER_FILE}`;
+
+/**
+ * The runner's bundling hooks: the shared layer-package strip, then `chmod 755`
+ * on the wrapper script. Exported for tests.
+ */
+export function buildAgentRunnerBundlingHook(): import("@aws-cdk/aws-lambda-python-alpha").ICommandHooks {
+  const strip = buildStripLayerPackagesHook();
+  return {
+    beforeBundling: (inputDir: string, outputDir: string): string[] =>
+      strip.beforeBundling(inputDir, outputDir),
+    afterBundling: (inputDir: string, outputDir: string): string[] => [
+      ...strip.afterBundling(inputDir, outputDir),
+      `chmod 755 ${outputDir}/${AGENT_RUNNER_WRAPPER_FILE}`,
+    ],
+  };
+}
+
 /** Exported for tests. */
 export { LAYER_PROVIDED_PACKAGES };
 export { PYTHON_ASSET_EXCLUDES } from "./python-asset-excludes";
@@ -1880,7 +1909,8 @@ export class ArbiterStack extends cdk.Stack {
     // arbiter/workerWrapper/agent_runner_host.py). Its execution role is the
     // default one the construct creates: CloudWatch Logs through
     // AWSLambdaBasicExecutionRole and, from the tracing aspect, X-Ray. It is
-    // given NO other grant, no environment variable and no trigger, so agent
+    // given NO other grant, no environment variable (but the wrapper path,
+    // below, which is a fixed string) and no trigger, so agent
     // code that reads this function's environment or memory finds nothing it
     // can use against the platform. Do not add a grant here without an owner
     // decision: arbiter-stack-agent-runner.test.ts fails on any data, identity,
@@ -1888,6 +1918,16 @@ export class ArbiterStack extends cdk.Stack {
     //
     // Same code asset and layer as the worker (the child runs agent_runner.py
     // and its siblings), handler in agent_runner_host.py.
+    //
+    // One run per process (CIT-852): the function does not run under the
+    // managed runtime's own loop. AWS_LAMBDA_EXEC_WRAPPER starts
+    // agent_runner_bootstrap.py, which fetches one event, runs
+    // agent_runner_host.handle_event, posts the answer and exits; the next run
+    // is served by a new process, so no process that held one tenant's
+    // credentials hosts another tenant's agent child. The configured handler
+    // (lambda_handler) refuses every event, so a deploy that loses the wrapper
+    // fails loudly instead of bringing the shared process back. Cost: every run
+    // is a cold start of this function.
     //
     // Capacity (CIT-814, consensus decision D12 option A): the runner is
     // reserved 10 concurrent executions and the worker queue's event source
@@ -1908,9 +1948,12 @@ export class ArbiterStack extends cdk.Stack {
       layers: [catalogLayer],
       bundling: pythonBundlingOverrides({
         assetHashType: cdk.AssetHashType.SOURCE,
-        commandHooks: stripLayerPackagesHook,
+        commandHooks: buildAgentRunnerBundlingHook(),
         assetExcludes: [...PYTHON_ASSET_EXCLUDES],
       }),
+      // One run per process (CIT-852): the wrapper starts a bootstrap that
+      // serves one event and exits. Not a secret, not a resource reference.
+      environment: { AWS_LAMBDA_EXEC_WRAPPER: AGENT_RUNNER_WRAPPER_PATH },
       timeout: cdk.Duration.minutes(15),
       memorySize: 1024,
       reservedConcurrentExecutions: 10,

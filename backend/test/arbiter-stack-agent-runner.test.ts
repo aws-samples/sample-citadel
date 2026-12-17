@@ -29,7 +29,10 @@ import {
 scaffoldBackendAssetDirs(["dist/lambda", "src/schema"]);
 scaffoldArbiterStubs();
 
-import { ArbiterStack } from "../lib/arbiter-stack";
+import {
+  ArbiterStack,
+  buildAgentRunnerBundlingHook,
+} from "../lib/arbiter-stack";
 
 // CloudFormation resources as plain JSON.
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -190,14 +193,67 @@ describe("ArbiterStack — agent runner function", () => {
   test("the runner environment holds no table, bucket, key or credential", () => {
     const fn = resources("AWS::Lambda::Function")[runnerLogicalId];
     const vars = fn.Properties.Environment?.Variables ?? {};
-    // Only the logging settings every function in the app gets; nothing that
-    // references a resource (a Ref or GetAtt would be an object, not a string).
+    // Only the logging settings every function in the app gets and the wrapper
+    // path (CIT-852); nothing that references a resource (a Ref or GetAtt
+    // would be an object, not a string).
     expect(
       Object.keys(vars).filter((k) => !k.startsWith("POWERTOOLS_")),
-    ).toEqual([]);
+    ).toEqual(["AWS_LAMBDA_EXEC_WRAPPER"]);
     expect(Object.values(vars).filter((v) => typeof v !== "string")).toEqual(
       [],
     );
+  });
+
+  // CIT-852: one run per process. The runtime's own loop would keep one process
+  // for many tenants' runs; the wrapper starts a bootstrap that serves one event
+  // and exits, so Lambda starts a new environment for the next run.
+  describe("one run per process (CIT-852)", () => {
+    const workerWrapperDir = path.resolve(
+      __dirname,
+      "../../arbiter/workerWrapper",
+    );
+
+    test("the runner starts the one-run bootstrap through the exec wrapper", () => {
+      const fn = resources("AWS::Lambda::Function")[runnerLogicalId];
+      expect(fn.Properties.Environment.Variables.AWS_LAMBDA_EXEC_WRAPPER).toBe(
+        "/var/task/agent_runner_wrapper.sh",
+      );
+    });
+
+    test("the wrapper and the bootstrap it starts are in the function's code directory", () => {
+      const wrapper = fs.readFileSync(
+        path.join(workerWrapperDir, "agent_runner_wrapper.sh"),
+        "utf8",
+      );
+      expect(wrapper).toContain("agent_runner_bootstrap.py");
+      expect(
+        fs.existsSync(path.join(workerWrapperDir, "agent_runner_bootstrap.py")),
+      ).toBe(true);
+    });
+
+    test("only the runner is started through the wrapper, not the worker", () => {
+      const worker = resources("AWS::Lambda::Function")[workerLogicalId];
+      expect(
+        worker.Properties.Environment.Variables.AWS_LAMBDA_EXEC_WRAPPER,
+      ).toBeUndefined();
+    });
+
+    test("the bundled asset makes the wrapper executable after bundling", () => {
+      const hook = buildAgentRunnerBundlingHook();
+      const after = hook.afterBundling("/asset-input", "/asset-output");
+      expect(after).toContain(
+        "chmod 755 /asset-output/agent_runner_wrapper.sh",
+      );
+      // the layer-package strip still runs
+      expect(after.some((c) => c.includes("/asset-output/boto3"))).toBe(true);
+    });
+
+    test("the function keeps its handler name; the host refuses what the runtime loop would pass it", () => {
+      template.hasResourceProperties("AWS::Lambda::Function", {
+        FunctionName: "citadel-agent-runner-test",
+        Handler: "agent_runner_host.lambda_handler",
+      });
+    });
   });
 
   test("only the worker role may invoke the runner", () => {

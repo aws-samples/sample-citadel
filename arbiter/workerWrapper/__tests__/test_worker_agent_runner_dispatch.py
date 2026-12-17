@@ -114,7 +114,7 @@ def runner(index, tmp_path):
     def invoke(payload: bytes) -> dict:
         event = json.loads(payload)
         calls.append(event)
-        return host.lambda_handler(event, None)
+        return host.handle_event(event, None)
 
     with patch.object(host, 'AGENT_RUNNER_PATH', str(script)), \
          patch.object(index, '_invoke_agent_runner', side_effect=invoke):
@@ -429,7 +429,7 @@ _HOST_DRIVER = textwrap.dedent(
     import agent_runner_host as host
     index.INVOCATION_TMP_ROOT = sys.argv[3]
     host.AGENT_RUNNER_PATH = sys.argv[4]
-    print(json.dumps(host.lambda_handler(json.load(sys.stdin), None)))
+    print(json.dumps(host.handle_event(json.load(sys.stdin), None)))
     """
 )
 
