@@ -1139,6 +1139,59 @@ def load_config_from_dynamodb(agent_name: str):
 
     return item
 
+
+class AgentRecordMismatchError(Exception):
+    """The record the worker loaded is not the record the Supervisor gated (CIT-868).
+
+    The dispatch carries ``agentRecordId``, the id of the entry whose release
+    and approval gates the Supervisor evaluated. The worker loads by the agent's
+    name, which the agent's author writes, so two records can share a name (or
+    one record's name can equal another's id). Refused before any credential,
+    code or tool work. ``failure_taxonomy`` classifies the class name UNKNOWN,
+    so the step runner's automatic retry never retries it. On the worker's SQS
+    path ``lambda_handler`` returns the message as a batch item failure (as it
+    does for the tenant and approval refusals): SQS delivers it again after the
+    visibility timeout, up to 3 receives, each refused the same way, and then
+    moves it to the worker DLQ.
+    """
+
+
+def _check_gated_record_id(event: dict, agent: dict, agent_name: str) -> None:
+    """Refuse a Supervisor dispatch whose gated record is not the loaded one.
+
+    ``agent`` is the item ``load_config_from_dynamodb`` returned, whose
+    ``agentId`` is the canonical record id after a thin pointer is followed.
+    A dispatch with no ``agentRecordId`` (a Supervisor from before CIT-868,
+    during a mixed deploy) runs and is logged; any other value that is not
+    exactly the loaded record's id fails closed.
+    """
+    gated_id = event.get('agentRecordId')
+    loaded_id = agent.get('agentId')
+    if gated_id is None:
+        print(json.dumps({
+            'level': 'WARN',
+            'component': 'WorkerWrapper',
+            'action': 'dispatch_without_record_id',
+            'node': agent_name,
+            'loadedRecordId': loaded_id if isinstance(loaded_id, str) else None,
+        }))
+        return
+    if isinstance(gated_id, str) and gated_id and gated_id == loaded_id:
+        return
+    print(json.dumps({
+        'level': 'ERROR',
+        'component': 'WorkerWrapper',
+        'action': 'agent_record_mismatch',
+        'node': agent_name,
+        'gatedRecordId': gated_id if isinstance(gated_id, str) else repr(type(gated_id).__name__),
+        'loadedRecordId': loaded_id if isinstance(loaded_id, str) else None,
+    }))
+    raise AgentRecordMismatchError(
+        f"the dispatch gated agent record for '{agent_name}' is not the record "
+        "the worker loaded; nothing was run"
+    )
+
+
 #: How many times a strict tool-config read re-asks for keys DynamoDB left
 #: unprocessed (throttling) before giving up. The first call counts.
 TOOL_CONFIG_LOAD_ATTEMPTS = 3
@@ -3663,6 +3716,8 @@ def process_event(event, context, message_attributes=None):
 
     agent = load_config_from_dynamodb(agent_name)
     config = agent['config']
+    # CIT-868: the record the Supervisor gated must be the record just loaded.
+    _check_gated_record_id(event, agent, agent_name)
     # Tenant isolation: verify agent record belongs to execution's org
     if org_id:
         from common.tenant_guard import require_same_org
