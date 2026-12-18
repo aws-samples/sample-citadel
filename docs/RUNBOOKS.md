@@ -75,6 +75,7 @@ Procedures
 - [S3 datastore bucket tag scan](#s3-datastore-bucket-tag-scan)
 - [Worker-state ttl backfill](#worker-state-ttl-backfill)
 - [Binding unbound agent code](#binding-unbound-agent-code)
+- [Binding an agent by hand](#binding-an-agent-by-hand)
 - [Platform check (deploy verification under the strict live-membership mode)](#platform-check)
 - [Set up the cap-mail sender](#cap-mail-sender-setup)
 - [Stack in ROLLBACK_COMPLETE or DELETE_FAILED](#failed-stack-delete)
@@ -575,6 +576,7 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 - A runner timeout (the function limit is 15 minutes) or a lost response.
 - A code regression in the runner host or the shared layer.
 - Every run fails at once with `AgentRunnerError ... AgentRunnerNotIsolated` in the worker's log (CIT-852): the function ran under the runtime's own loop, not the one-run bootstrap, and the host refuses to serve a second tenant in that process. Check the runner's configuration: `AWS_LAMBDA_EXEC_WRAPPER` must be `/var/task/agent_runner_wrapper.sh`, and the code package must hold `agent_runner_wrapper.sh` (executable) and `agent_runner_bootstrap.py`. A wrapper that does not recognise the runtime's start command logs `agent runner wrapper: unexpected runtime command` and the function fails to start; read the runtime command in the log and fix the wrapper. Do not remove the refusal in `agent_runner_host.lambda_handler` to get runs through: it is what keeps one tenant's credentials out of another tenant's reach.
+- The runner's log group holds `descendant_kill_incomplete` (level ERROR, CIT-867): when a run ended, the runner killed the agent's process tree in 20 passes that each found a process and one was still there, so the agent code keeps forking new processes. The line is not written for a process that forks and exits faster than the runner's listing of `/proc` can follow, so its absence does not prove that nothing outlived the run. `descendant_processes_killed` (WARNING, with the `WorkerStrayProcessesKilled` metric) names how many were killed. Match the time of the line with the runs listed in the triage steps above and review that agent's code.
 
 **Remediation.**
 
@@ -1544,9 +1546,46 @@ For each record, in this order: (i) an APPROVED or PENDING_APPROVAL record goes 
 2. An approver reads the code in the editor before approving. The flat location was shared, so the bytes were never reviewed as belonging to this record; the digest now pins them, and approval is the first time anyone reviews them as such.
 3. When every bound record is back in service and CIT-750 is deployed, the flat files under `agents/` that no record needs can be deleted by the owner. The script does not delete them. Seeded agents keep their flat files.
 
-**What it cannot do.** A record whose file is gone, or whose row has no file name, has no code to bind. The ledger lists it as `not-bindable`; the owner re-creates the agent or pastes its code in the editor.
+**What it cannot do.** A record whose file is gone, or whose row has no file name, has no code to bind. The ledger lists it as `not-bindable`; the owner re-creates the agent or pastes its code in the editor ([Binding an agent by hand](#binding-an-agent-by-hand)).
 
 **Escalation.** A `failed` count that stays above 0 after a second run, or a ledger record with `target-exists-with-other-bytes`, goes to the platform on-call engineer. Record the environment, the counts and the ledger reason.
+
+<a id="binding-an-agent-by-hand"></a>
+
+## Binding an agent by hand
+
+This is a procedure per agent, not an alarm. It is for an agent whose record names no code (no `codeKey` and `codeSha256`) and which [Binding unbound agent code](#binding-unbound-agent-code) could not bind: no file directly under `agents/`, or no file name (CIT-873, decision D35). Why this path and not a script: [AGENT_RECORDS.md, Binding an agent by hand](AGENT_RECORDS.md#binding-an-agent-by-hand-cit-873).
+
+**Who.** An architect or admin of the record's organisation saves the code (for another user's `DRAFT`, only its creator or an admin). An admin approves. Your own credentials need `dynamodb:Scan` on `citadel-agents-<env>` (step 1) and `s3:GetObject` and `s3:ListBucket` on the code bucket (steps 2 and 3); no stack role is involved.
+
+**1. Find the agents.** The refusal `N agents of this workflow cannot run, so it was not started: <name> (needs code)` names the agents of one workflow. To list every unbound agent, scan the agents table (read-only; the seeded `fabricator` agent has no module and carries neither field, so it can appear in the result; it needs no code):
+
+```bash
+aws dynamodb scan --table-name citadel-agents-<env> --region <region> \
+  --filter-expression 'attribute_not_exists(#c) AND (attribute_not_exists(#k) OR #k = :e OR attribute_not_exists(#s) OR #s = :e)' \
+  --expression-attribute-names '{"#c":"_canonicalRecordId","#k":"codeKey","#s":"codeSha256","#n":"name","#o":"orgId","#r":"registryStatus"}' \
+  --expression-attribute-values '{":e":{"S":""}}' \
+  --projection-expression 'agentId, #n, #o, #r' --output table
+```
+
+**2. Look for an older file.** List the name-keyed prefix of the agent's exact name (names that differ by a hyphen or an underscore are different agents):
+
+```bash
+aws s3api list-objects-v2 --bucket <code bucket> --prefix 'agents/<agent name>/' \
+  --query 'Contents[].[Key,Size,LastModified]' --output table
+```
+
+No object: go to "No stored file" below. The worker, `getAgentCode` and `bind-flat-agent-code.ts` never read this prefix (CIT-750), so a file found here binds nothing until you do step 3 to 5.
+
+**3. Read and review the file.** `aws s3 cp s3://<code bucket>/agents/<agent name>/<file> <local file>`. Read it as this agent's code: the prefix is built from a name and nothing in the key ties the file to this record, so your review is the only check that it belongs to it. Do not copy the object to `agents/<recordId>/` yourself.
+
+**4. Save it in the Code tab.** Open the Agent Catalog (`/agent-catalog`), open the agent, choose the Code tab, Edit, paste the code, Save. For an `APPROVED` agent a dialog says "Saving will require re-approval"; choose Save. The save binds the code, runs the code validator (its findings are advice) and returns the record to `DRAFT`.
+
+**5. Submit and approve.** On the `DRAFT` agent (its card or its details page) choose Activate; the record becomes `PENDING_APPROVAL`, or `APPROVED` at once when the registry auto-approves. An approver opens `/approvals` (Pending Approvals), reads the "Code check" column and the code, and approves.
+
+**6. Check.** Start the workflow again; the refusal no longer names the agent. Once `registry-sync` has mirrored the stamp into the row, the scan of step 1 no longer lists it.
+
+**No stored file.** There is no code to load. Write the agent's code in the Code tab and continue with step 4, or re-create the agent.
 
 <a id="recording-code-validator-results"></a>
 

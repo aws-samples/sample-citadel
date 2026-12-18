@@ -79,7 +79,7 @@ The governance engine operates in one of three modes, set globally
 per environment. The current mode is shown in the **ModeBadge** in
 the header of every governance page.
 
-- **`permissive`** *(default)*. The engine evaluates nothing. Agents
+- **`permissive`** _(default)_. The engine evaluates nothing. Agents
   act freely. A telemetry-only signal is emitted so you can still see
   the shape of agent traffic, but no decisions are made and nothing
   is logged to the ledger. You will see this mode at first deploy,
@@ -121,7 +121,7 @@ Three status cards run across the top of the page.
   counts are all zero; in `shadow` mode they reflect would-have-been
   decisions; in `strict` mode they reflect actual enforcement. The
   card links straight into the Ledger filtered to the same window.
-- **Reconciler.** *(admin-only.)* Drift between the registry and the
+- **Reconciler.** _(admin-only.)_ Drift between the registry and the
   ledger, broken down into in-sync, missing, stale, and orphan
   counts. A non-zero "missing" or "orphan" value here is your earliest
   signal that registry sync has degraded.
@@ -453,7 +453,7 @@ Two specialised controls accompany the canvas:
 - **Time-machine scrubber.** Replays the last sixty seconds of
   findings as they happened. Use this to "see" live traffic
   decompose into stages.
-- **Counterfactual evaluator** (*Edit and re-evaluate*). Lets you
+- **Counterfactual evaluator** (_Edit and re-evaluate_). Lets you
   edit the request — change the agent, the tool, the parameters —
   and replays it client-side without a backend round-trip. The
   resulting verdict is computed from the same engine logic as
@@ -630,8 +630,15 @@ edge in the chain shows a policy summary — the actions and
 resources granted at that hop. Click an edge to expand it into the
 full IAM policy JSON.
 
+The cross-account hop is read from IAM only when the role named in the
+resource's configuration is a role of the Citadel account. A role in a
+customer's own account cannot be read from here, so that hop shows the
+recorded role ARN, no policy, and the note `cross-account role not
+inspectable from this account (CIT-652 hop)`. A role of the Citadel account
+is shown only when IAM returns exactly the recorded ARN.
+
 A **drift-detector overlay** flags roles whose inline policy
-actions are a *superset* of what `requiredPolicies()` declares for
+actions are a _superset_ of what `requiredPolicies()` declares for
 that resource. A superset means the role grants more than the
 declared contract requires, which usually means the role is stale
 (declared permissions were tightened, but the role wasn't updated)
@@ -782,7 +789,7 @@ experienced operator or page the on-call.
 **The blast-radius preview on the authority graph shows fewer
 paths than I expected.** The preview only includes paths that are
 reachable from currently-active authority units. If the unit you
-are about to revoke is referenced by a *suspended* downstream
+are about to revoke is referenced by a _suspended_ downstream
 unit, that path will not be highlighted. Inspect the graph
 manually for any suspended authority before you revoke.
 
@@ -799,7 +806,7 @@ In-repo references and adjacent documentation:
 
 - [`docs/GOVERNANCE_ROLLOUT_RUNBOOK.md`](./GOVERNANCE_ROLLOUT_RUNBOOK.md)
   — SRE-facing runbook for the actual mode flips via CDK and SSM,
-  including the canonical *Mode Semantics (Decision #6)* section.
+  including the canonical _Mode Semantics (Decision #6)_ section.
   This UI guide assumes you have read at least that section.
 - [`docs/AGENT_PERMISSIONS.md`](./AGENT_PERMISSIONS.md) — the RBAC
   model that underlies viewer vs admin in the governance UI, and

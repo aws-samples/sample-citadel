@@ -8255,6 +8255,161 @@ describe("getTrustPath", () => {
     expect(result.hops[2].scope).toBe("datastore");
   });
 
+  describe("cross-account hop is not resolved by name in the platform account (CIT-870)", () => {
+    // IAM GetRole looks a role up by NAME in the account the client runs in.
+    // The platform account holds a harmless role with the same name as the
+    // tenant's role in another account.
+    const OTHER_ACCOUNT_ROLE_ARN =
+      "arn:aws:iam::222222222222:role/citadel-ds-x";
+    const CROSS_NOTE =
+      "cross-account role not inspectable from this account (CIT-652 hop)";
+
+    function armPlatformRoleWithSameName(): void {
+      armSts();
+      iamMock
+        .on(GetRoleCommand)
+        .callsFake(async (input: GetRoleCommandInput) => ({
+          Role: {
+            RoleName: input.RoleName,
+            AssumeRolePolicyDocument: makeTrustPolicy(
+              "arn:aws:iam::123456789012:role/platform-only-principal",
+            ),
+            Arn: `arn:aws:iam::${ACCOUNT_ID}:role/${input.RoleName}`,
+            Path: "/",
+            RoleId: "AID",
+            CreateDate: new Date(),
+          },
+        }));
+      iamMock.on(GetRolePolicyCommand).resolves({
+        PolicyName: "DataStoreAccess",
+        PolicyDocument: makeInlinePolicy(
+          ["s3:GetObject"],
+          ["arn:aws:s3:::platform-bucket/*"],
+        ),
+      });
+    }
+
+    function armDatastore(resourceId: string, crossAccountRoleArn: string) {
+      ddbMock
+        .on(GetCommand, { TableName: "citadel-datastores-test" })
+        .resolves({
+          Item: { dataStoreId: resourceId, config: { crossAccountRoleArn } },
+        });
+    }
+
+    type Report = {
+      hops: Array<{
+        scope: string;
+        arn: string;
+        trustPolicyPrincipals: string[];
+        inlinePolicy: unknown[];
+        inlinePolicyName: string | null;
+        totalActions: number;
+      }>;
+      notes: string[];
+    };
+
+    async function run(resourceId: string): Promise<Report> {
+      isAdminFromEventMock.mockReturnValue(true);
+      return (await handler(
+        makeEvent({
+          fieldName: "getTrustPath",
+          args: { resourceType: "datastore", resourceId },
+        }),
+      )) as Report;
+    }
+
+    test("a role in another account is shown as not inspectable, with none of the same-named platform role's policy", async () => {
+      armPlatformRoleWithSameName();
+      armDatastore("ds-870a", OTHER_ACCOUNT_ROLE_ARN);
+
+      const result = await run("ds-870a");
+
+      const cross = result.hops.find((h) => h.scope === "cross-account");
+      expect(cross).toBeDefined();
+      expect(cross?.arn).toBe(OTHER_ACCOUNT_ROLE_ARN);
+      expect(cross?.inlinePolicy).toEqual([]);
+      expect(cross?.trustPolicyPrincipals).toEqual([]);
+      expect(cross?.totalActions).toBe(0);
+      expect(result.notes).toContain(CROSS_NOTE);
+    });
+
+    test("no IAM call is made for the role of another account", async () => {
+      armPlatformRoleWithSameName();
+      armDatastore("ds-870b", OTHER_ACCOUNT_ROLE_ARN);
+
+      await run("ds-870b");
+
+      expect(
+        iamMock.commandCalls(GetRoleCommand, { RoleName: "citadel-ds-x" }),
+      ).toHaveLength(0);
+      expect(
+        iamMock.commandCalls(GetRolePolicyCommand, {
+          RoleName: "citadel-ds-x",
+        }),
+      ).toHaveLength(0);
+    });
+
+    test("the scoped hop of the platform account is still read", async () => {
+      armPlatformRoleWithSameName();
+      armDatastore("ds-870c", OTHER_ACCOUNT_ROLE_ARN);
+
+      const result = await run("ds-870c");
+
+      const scoped = result.hops.find((h) => h.scope === "datastore");
+      expect(scoped?.arn).toBe(
+        `arn:aws:iam::${ACCOUNT_ID}:role/citadel-ds-ds-870c`,
+      );
+      expect(scoped?.inlinePolicy).toHaveLength(1);
+    });
+
+    test("a malformed role ARN is treated as another account: no IAM call", async () => {
+      armPlatformRoleWithSameName();
+      armDatastore("ds-870d", "arn:aws:iam::999:role/citadel-ds-x");
+
+      const result = await run("ds-870d");
+
+      const cross = result.hops.find((h) => h.scope === "cross-account");
+      expect(cross?.inlinePolicy).toEqual([]);
+      expect(result.notes).toContain(CROSS_NOTE);
+      expect(
+        iamMock.commandCalls(GetRoleCommand, { RoleName: "citadel-ds-x" }),
+      ).toHaveLength(0);
+    });
+
+    test("a role of the platform account whose ARN IAM does not return as recorded is refused", async () => {
+      armPlatformRoleWithSameName();
+      // Recorded with a path; IAM answers the role without it.
+      armDatastore(
+        "ds-870e",
+        `arn:aws:iam::${ACCOUNT_ID}:role/other-path/citadel-ds-x`,
+      );
+
+      const result = await run("ds-870e");
+
+      const cross = result.hops.find((h) => h.scope === "cross-account");
+      expect(cross?.inlinePolicy).toEqual([]);
+      expect(cross?.trustPolicyPrincipals).toEqual([]);
+      expect(result.notes.some((n) => n.startsWith("Role resolved as "))).toBe(
+        true,
+      );
+    });
+
+    test("a role of the platform account whose ARN matches the record is still shown", async () => {
+      armPlatformRoleWithSameName();
+      armDatastore("ds-870f", `arn:aws:iam::${ACCOUNT_ID}:role/citadel-ds-x`);
+
+      const result = await run("ds-870f");
+
+      const cross = result.hops.find((h) => h.scope === "cross-account");
+      expect(cross?.inlinePolicy).toHaveLength(1);
+      expect(cross?.trustPolicyPrincipals).toEqual([
+        "arn:aws:iam::123456789012:role/platform-only-principal",
+      ]);
+      expect(result.notes).not.toContain(CROSS_NOTE);
+    });
+  });
+
   test("integration path queries by GSI and emits scoped role with citadel-int- prefix", async () => {
     isAdminFromEventMock.mockReturnValue(true);
     armSts();

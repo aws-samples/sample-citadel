@@ -1001,6 +1001,153 @@ def sweep_stray_processes(
         return 0
 
 
+# The bounded number of passes of ``kill_descendants`` (CIT-867).
+DESCENDANT_KILL_MAX_PASSES = 20
+# A pass that finds no live descendant does not end the loop on its own: a
+# process that forks and calls setsid() in a loop can be between its fork and
+# its exit when the listing is read, and the listing then holds only zombies.
+# The loop ends after this many such passes in a row, pausing between them.
+DESCENDANT_KILL_QUIET_PASSES = 3
+DESCENDANT_KILL_QUIET_PAUSE_S = 0.002
+
+
+def _live_descendants(table: dict, root_pid: int) -> tuple:
+    """(live, zombies): pids whose parent chain reaches ``root_pid``.
+
+    ``table`` maps pid to (uid, ppid, starttime, state), as built by the sweep.
+    A walk from the root over a parent-to-children map, so a cycle that never
+    reaches the root is never visited.
+    """
+    children: dict = {}
+    for pid, (_uid, ppid, _start, _state) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    live, zombies, seen, stack = [], [], {root_pid}, [root_pid]
+    while stack:
+        for pid in children.get(stack.pop(), ()):
+            if pid in seen:
+                continue
+            seen.add(pid)
+            stack.append(pid)
+            (zombies if table[pid][3] == 'Z' else live).append(pid)
+    return sorted(live), sorted(zombies)
+
+
+def kill_descendants(
+    *, proc_root: str | None = None, self_pid: int | None = None,
+    signal_fn=None, allowed_pids: frozenset | None = None,
+    max_passes: int = DESCENDANT_KILL_MAX_PASSES,
+) -> int:
+    """Kill every descendant of this process before it ends (CIT-867).
+
+    ``sweep_stray_processes`` spares what ``_stray_baseline`` holds, and the
+    baseline is taken when ``index`` is imported. The agent runner imports it
+    in a process that serves one event, after the event has arrived, so a
+    process an earlier run left behind is in that baseline. This does not read
+    the baseline: it kills what descends from this process, by parent chain
+    (an orphan is adopted here, see ``_adopt_orphans``).
+
+    Each pass lists /proc once (newest pid first), sends SIGSTOP to every live
+    descendant, then SIGKILL, so none can fork again between the listing and
+    the kill, and reaps the ones that are our children. The loop ends after
+    ``DESCENDANT_KILL_QUIET_PASSES`` passes in a row that find no live
+    descendant (a short pause between them), because one empty listing can
+    miss a process that was between its fork and its exit. At most
+    ``max_passes`` passes may find a descendant. A tree still there after that
+    is logged as ``descendant_kill_incomplete``; nothing more is attempted. A
+    process that forks and exits faster than a listing can still be missed,
+    and then nothing is logged.
+
+    Gated like the sweep: only inside the Lambda sandbox does it read the real
+    /proc. A caller (a test) may inject a fake ``proc_root``; then ``signal_fn``
+    or ``allowed_pids`` is required, and ``allowed_pids`` limits every signal and
+    reap. ``signal_fn(pid, signum)`` replaces ``os.kill``. Returns the number
+    of processes killed; never raises.
+    """
+    try:
+        injected = proc_root is not None and os.path.abspath(proc_root) != _REAL_PROC_ROOT
+        proc_root = _resolve_proc_root(proc_root)
+        if proc_root is None:
+            return 0
+        if injected and signal_fn is None and allowed_pids is None:
+            return 0  # a fake tree must never drive os.kill on real pids
+        self_pid = os.getpid() if self_pid is None else self_pid
+        send = signal_fn or os.kill
+        reap = signal_fn is None  # an injected callback only simulates; nothing to wait on
+
+        def _descendants() -> tuple:
+            table = {}
+            # Newest pid first: the youngest generation of a fork-and-setsid()
+            # loop has the highest pid, and by the time an ascending scan has
+            # read it, it has forked its successor and exited.
+            for pid in sorted(_list_pids(proc_root), reverse=True):
+                st = _proc_stat(pid, proc_root)
+                if st:
+                    table[pid] = st
+            live, zombies = _live_descendants(table, self_pid)
+            if allowed_pids is not None:
+                live = [p for p in live if p in allowed_pids]
+                zombies = [p for p in zombies if p in allowed_pids]
+            return live, zombies
+
+        killed = 0
+        refused: set = set()
+        clean = False
+        quiet = 0  # passes in a row that found no live descendant
+        busy = 0   # passes that found one; only these count toward ``max_passes``
+        while busy < max(0, max_passes):
+            live, zombies = _descendants()
+            if reap:
+                for pid in zombies:
+                    _reap(pid)  # already dead; only the exit status is left to collect
+            if not live:
+                quiet += 1
+                if quiet >= DESCENDANT_KILL_QUIET_PASSES:
+                    clean = True
+                    break
+                time.sleep(DESCENDANT_KILL_QUIET_PAUSE_S)
+                continue
+            quiet = 0
+            busy += 1
+            progress = 0
+            for signum in (signal.SIGSTOP, signal.SIGKILL):
+                for pid in live:
+                    try:
+                        send(pid, signum)
+                        if signum == signal.SIGKILL:
+                            killed += 1
+                        progress += 1
+                    except ProcessLookupError:
+                        progress += 1  # intentional: exited on its own
+                    except OSError as exc:
+                        if pid not in refused:
+                            refused.add(pid)
+                            print(json.dumps({'level': 'WARN', 'component': 'WorkerWrapper',
+                                              'action': 'descendant_kill_failed',
+                                              'pid': pid, 'error': str(exc)}))
+            if reap:
+                for pid in live:
+                    _reap(pid)
+            if not progress:
+                break  # every signal was refused: another pass changes nothing
+        remaining = 0 if clean else len(_descendants()[0])
+        if remaining:
+            print(json.dumps({'level': 'ERROR', 'component': 'WorkerWrapper',
+                              'action': 'descendant_kill_incomplete',
+                              'remaining': remaining, 'passes': max_passes}))
+        if killed:
+            print(json.dumps({
+                'level': 'WARNING', 'component': 'WorkerWrapper',
+                'action': 'descendant_processes_killed', 'count': killed,
+                'metric': emf_metrics.METRIC_WORKER_STRAY_PROCESSES_KILLED,
+            }))
+            emf_metrics.emit_count(emf_metrics.METRIC_WORKER_STRAY_PROCESSES_KILLED, killed)
+        return killed
+    except Exception as exc:  # noqa: BLE001 — the kill must never break dispatch
+        print(json.dumps({'level': 'ERROR', 'component': 'WorkerWrapper',
+                          'action': 'descendant_kill_crashed', 'error': str(exc)}))
+        return 0
+
+
 _capture_stray_baseline()
 _adopt_orphans()
 atexit.register(_end_invocation_dir)  # nothing private outlives the process
@@ -1138,6 +1285,59 @@ def load_config_from_dynamodb(agent_name: str):
             )
 
     return item
+
+
+class AgentRecordMismatchError(Exception):
+    """The record the worker loaded is not the record the Supervisor gated (CIT-868).
+
+    The dispatch carries ``agentRecordId``, the id of the entry whose release
+    and approval gates the Supervisor evaluated. The worker loads by the agent's
+    name, which the agent's author writes, so two records can share a name (or
+    one record's name can equal another's id). Refused before any credential,
+    code or tool work. ``failure_taxonomy`` classifies the class name UNKNOWN,
+    so the step runner's automatic retry never retries it. On the worker's SQS
+    path ``lambda_handler`` returns the message as a batch item failure (as it
+    does for the tenant and approval refusals): SQS delivers it again after the
+    visibility timeout, up to 3 receives, each refused the same way, and then
+    moves it to the worker DLQ.
+    """
+
+
+def _check_gated_record_id(event: dict, agent: dict, agent_name: str) -> None:
+    """Refuse a Supervisor dispatch whose gated record is not the loaded one.
+
+    ``agent`` is the item ``load_config_from_dynamodb`` returned, whose
+    ``agentId`` is the canonical record id after a thin pointer is followed.
+    A dispatch with no ``agentRecordId`` (a Supervisor from before CIT-868,
+    during a mixed deploy) runs and is logged; any other value that is not
+    exactly the loaded record's id fails closed.
+    """
+    gated_id = event.get('agentRecordId')
+    loaded_id = agent.get('agentId')
+    if gated_id is None:
+        print(json.dumps({
+            'level': 'WARN',
+            'component': 'WorkerWrapper',
+            'action': 'dispatch_without_record_id',
+            'node': agent_name,
+            'loadedRecordId': loaded_id if isinstance(loaded_id, str) else None,
+        }))
+        return
+    if isinstance(gated_id, str) and gated_id and gated_id == loaded_id:
+        return
+    print(json.dumps({
+        'level': 'ERROR',
+        'component': 'WorkerWrapper',
+        'action': 'agent_record_mismatch',
+        'node': agent_name,
+        'gatedRecordId': gated_id if isinstance(gated_id, str) else repr(type(gated_id).__name__),
+        'loadedRecordId': loaded_id if isinstance(loaded_id, str) else None,
+    }))
+    raise AgentRecordMismatchError(
+        f"the dispatch gated agent record for '{agent_name}' is not the record "
+        "the worker loaded; nothing was run"
+    )
+
 
 #: How many times a strict tool-config read re-asks for keys DynamoDB left
 #: unprocessed (throttling) before giving up. The first call counts.
@@ -3688,6 +3888,8 @@ def process_event(event, context, message_attributes=None):
 
     agent = load_config_from_dynamodb(agent_name)
     config = agent['config']
+    # CIT-868: the record the Supervisor gated must be the record just loaded.
+    _check_gated_record_id(event, agent, agent_name)
     # Tenant isolation: verify agent record belongs to execution's org
     if org_id:
         from common.tenant_guard import require_same_org

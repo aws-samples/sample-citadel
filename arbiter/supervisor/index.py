@@ -1656,6 +1656,17 @@ def process_agent_call(agents_config, orchestration, agent_name, agent_input, ag
         "orgId": org_id
     }
 
+    # CIT-868: name the record the gates evaluated. ``agent_config`` is the
+    # first entry with this name, the same entry ``governed_process_agent_call``
+    # gates (release pointer, record approval), and its ``agentId`` is the row's
+    # own id (CIT-797). The worker loads by ``node`` (the name, which is the
+    # agent author's own text) and refuses a record whose id differs. Omitted
+    # when the row carries no id, so a dispatch the worker cannot compare is
+    # one it logs and runs (mixed deploy), never one with a made-up id.
+    _gated_record_id = agent_config.get('agentId')
+    if isinstance(_gated_record_id, str) and _gated_record_id:
+        payload['agentRecordId'] = _gated_record_id
+
     # Additive: stamp the supervisor's own Converse-call usage record on the
     # dispatch payload when one was captured. Omitted entirely (not a null
     # key) when the caller didn't supply one — keeps the payload unchanged
