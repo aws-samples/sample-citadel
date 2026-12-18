@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -324,6 +325,11 @@ _DRIVER = textwrap.dedent(
     """
 )
 
+# The dev log of 2026-12-18 (CIT-876): every runner process had pid 2. This
+# driver makes a new interpreter report pid 2, as a restarted runtime process
+# does, so a test can show that the id does not follow the pid.
+_DRIVER_WITH_PID_2 = 'import os\nos.getpid = lambda: 2\n' + _DRIVER
+
 _PROBE = _SCAN + textwrap.dedent(
     """
     import json, os, sys
@@ -364,6 +370,32 @@ _TRIVIAL_CHILD = textwrap.dedent(
     print(json.dumps({'response': 'ok', 'usage': []}))
     """
 )
+
+
+_PROCESS_ID_RE = re.compile(r'[0-9a-f]{32}')
+
+# Two runs handed to handle_event in one interpreter (the bootstrap serves one;
+# this is how a test sees that the id belongs to the process, not to the run).
+_TWO_RUNS_DRIVER = textwrap.dedent(
+    """
+    import json, sys
+    sys.path[:0] = [sys.argv[1], sys.argv[2]]
+    import index
+    import agent_runner_host as host
+    index.INVOCATION_TMP_ROOT = sys.argv[3]
+    host.AGENT_RUNNER_PATH = sys.argv[4]
+    import agent_runner_bootstrap as bootstrap
+    event = json.load(sys.stdin)
+    context = bootstrap.InvocationContext('request-id', 'test-function', bootstrap._now_ms() + 60000)
+    for _ in range(2):
+        host.handle_event(event, context)
+    """
+)
+
+
+def _child_finished_lines(out: str) -> list[dict]:
+    return [json.loads(line) for line in out.splitlines()
+            if line.startswith('{') and '"agent_child_finished"' in line]
 
 
 def _runner_event(secret: str) -> dict:
@@ -420,21 +452,63 @@ class TestAcrossProcesses:
         assert report['found'][_SECOND_PATTERN] is True, 'control: the scan must see this run\'s own secret'
         assert report['found'][_FIRST_PATTERN] is False
 
-    def test_each_run_logs_the_pid_of_its_own_runner_process(self, tmp_path):
-        # CIT-872: the after-deploy check reads one pid per run from the
-        # runner's log group; two runs in two processes log two pids.
+    def test_each_run_logs_a_process_id_of_its_own_runner_process(self, tmp_path):
+        # CIT-876: the after-deploy check reads one value per run from the
+        # runner's log group. The pid cannot be that value: Lambda restarts the
+        # runtime process in the same execution environment after each exit,
+        # and the dev log showed hostPid 2 on every run. The id is random,
+        # drawn once at process start, so two processes never share it.
         logs: list[str] = []
         _run_runner_process(tmp_path, _DRIVER, _TRIVIAL_CHILD, _runner_event(_FIRST_SECRET), logs)
         _run_runner_process(tmp_path, _DRIVER, _TRIVIAL_CHILD, _runner_event(_SECOND_SECRET), logs)
-        pids = []
+        ids, pids = [], []
         for out in logs:
-            lines = [json.loads(line) for line in out.splitlines()
-                     if line.startswith('{') and '"agent_child_finished"' in line]
-            assert len(lines) == 1
-            assert isinstance(lines[0]['hostPid'], int) and not isinstance(lines[0]['hostPid'], bool)
-            pids.append(lines[0]['hostPid'])
-        assert pids[0] != pids[1]
+            line = _child_finished_lines(out)[0]
+            assert _PROCESS_ID_RE.fullmatch(line['processId']), line['processId']
+            assert isinstance(line['hostPid'], int) and not isinstance(line['hostPid'], bool)
+            ids.append(line['processId'])
+            pids.append(line['hostPid'])
+        assert ids[0] != ids[1]
         assert os.getpid() not in pids
+
+    def test_two_processes_with_the_same_pid_log_different_process_ids(self, tmp_path):
+        logs: list[str] = []
+        _run_runner_process(tmp_path, _DRIVER_WITH_PID_2, _TRIVIAL_CHILD, _runner_event(_FIRST_SECRET), logs)
+        _run_runner_process(tmp_path, _DRIVER_WITH_PID_2, _TRIVIAL_CHILD, _runner_event(_SECOND_SECRET), logs)
+        lines = [_child_finished_lines(out)[0] for out in logs]
+        assert [line['hostPid'] for line in lines] == [2, 2]
+        assert lines[0]['processId'] != lines[1]['processId']
+
+    def test_two_processes_handed_the_same_event_log_different_process_ids(self, tmp_path):
+        # The id comes from neither the event nor a credential in it: the same
+        # event bytes, the same request id and the same secrets give two ids.
+        logs: list[str] = []
+        event = _runner_event(_FIRST_SECRET)
+        _run_runner_process(tmp_path, _DRIVER, _TRIVIAL_CHILD, event, logs)
+        _run_runner_process(tmp_path, _DRIVER, _TRIVIAL_CHILD, event, logs)
+        first, second = (_child_finished_lines(out)[0]['processId'] for out in logs)
+        assert first != second
+        for out in logs:
+            assert _FIRST_SECRET not in out
+            assert 'ASIA' + _FIRST_SECRET not in out
+
+    def test_the_process_id_stays_the_same_across_runs_in_one_process(self, tmp_path):
+        child = tmp_path / 'child.py'
+        child.write_text(_TRIVIAL_CHILD)
+        scratch = tmp_path / 'runner-tmp'
+        scratch.mkdir()
+        env = {'PATH': os.environ.get('PATH', ''), 'AWS_REGION': 'us-east-1'}
+        done = subprocess.run(
+            [sys.executable, '-c', _TWO_RUNS_DRIVER, _WORKER_WRAPPER_DIR, _ARBITER_DIR,
+             str(scratch), str(child)],
+            input=json.dumps(_runner_event(_FIRST_SECRET)),
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        assert done.returncode == 0, done.stderr
+        lines = _child_finished_lines(done.stdout)
+        assert len(lines) == 2
+        assert lines[0]['processId'] == lines[1]['processId']
+        assert _PROCESS_ID_RE.fullmatch(lines[0]['processId'])
 
     def test_the_second_runs_agent_child_cannot_read_the_first_runs_credentials(self, tmp_path):
         _run_runner_process(tmp_path, _DRIVER, _PROBE, _runner_event(_FIRST_SECRET))

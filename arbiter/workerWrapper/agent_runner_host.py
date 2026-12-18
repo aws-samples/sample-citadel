@@ -53,6 +53,7 @@ import binascii
 import importlib
 import json
 import os
+import secrets
 import signal
 import subprocess
 import sys
@@ -67,6 +68,14 @@ from credential_guard import (
 )
 
 CONTRACT_VERSION = 1
+
+# A random id drawn once, when this module is imported at the start of the
+# runner process (CIT-876). It is logged next to the pid on each run, because
+# Lambda restarts the runtime process in the same execution environment and the
+# new process can get the same pid (dev, 2026-12-18: hostPid 2 on every run).
+# It comes from the OS random source, never from the event or a credential.
+_PROCESS_ID = secrets.token_hex(16)
+
 AGENT_RUNNER_PATH = os.path.join(os.path.dirname(__file__), 'agent_runner.py')
 
 # Env names the worker and the child agree on (worker_governance.py,
@@ -436,5 +445,5 @@ def _run(run: _Run, context, worker) -> dict:
     _log('agent_child_finished', returncode=returncode, timedOut=timed_out,
          stdoutBytes=len(stdout), stderrChars=len(stderr),
          durationMs=int((time.monotonic() - started) * 1000),
-         hostPid=os.getpid())
+         hostPid=os.getpid(), processId=_PROCESS_ID)
     return _fit_response(result)
