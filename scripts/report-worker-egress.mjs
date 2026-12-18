@@ -6,7 +6,7 @@
  * execution environment (arbiter/workerWrapper/agent_runner_host.py,
  * `_spawn_agent_child`; the worker function runs no agent code since CIT-812),
  * so the child has the network the function has. Pass the runner's name
- * (`citadel-agent-runner-<env>`). This script reads the function's VPC
+ * (`citadel-agent-runner-tenant-<env>`). This script reads the function's VPC
  * settings and says whether a route to the internet exists. It answers one
  * question for the capability brokers (docs/RISK_REGISTER.md, RR-17): can agent
  * code reach the internet without going through a broker?

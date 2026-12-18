@@ -58,12 +58,20 @@ def runtime_sys_paths(environ, version_info=None, *, layer_root: str = '/opt') -
 
 
 class InvocationContext:
-    """The parts of the Lambda context object the host uses."""
+    """The parts of the Lambda context object the host uses.
 
-    def __init__(self, request_id: str, function_arn: str, deadline_ms: int) -> None:
+    ``tenant_id`` is the tenant the invoker named (CIT-866), as the Runtime API
+    delivers it in ``Lambda-Runtime-Aws-Tenant-Id``, the header the runtime's own
+    Python client (awslambdaric) reads into ``context.tenant_id``. ``None`` when
+    the header is absent.
+    """
+
+    def __init__(self, request_id: str, function_arn: str, deadline_ms: int,
+                 tenant_id: str | None = None) -> None:
         self.aws_request_id = request_id
         self.invoked_function_arn = function_arn
         self._deadline_ms = deadline_ms
+        self.tenant_id = tenant_id
 
     def get_remaining_time_in_millis(self) -> int:
         return max(0, self._deadline_ms - _now_ms())
@@ -140,6 +148,7 @@ def serve_one_event(environ, handler) -> int:
         request_id,
         headers.get('lambda-runtime-invoked-function-arn', ''),
         int(headers.get('lambda-runtime-deadline-ms') or 0),
+        headers.get('lambda-runtime-aws-tenant-id') or None,
     )
 
     try:

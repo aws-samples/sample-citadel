@@ -560,7 +560,7 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 
 ## citadel-agent-runner-failures
 
-**Symptom.** The worker counted at least one failed run of the agent runner Lambda (`citadel-agent-runner-<env>`, the function that runs agent code for the worker) in 5 minutes: the metric `AgentRunnerFailed` in `Citadel/Workflows`. A run is counted when the invoke raised (a throttle, a timeout, a connection error), the function answered with a function error, or the answer was not the version-1 envelope. An agent that fails inside a runner that answered normally is a node failure and is not counted here ([citadel-workflow-node-failure](#citadel-workflow-node-failure)).
+**Symptom.** The worker counted at least one failed run of the agent runner Lambda (`citadel-agent-runner-tenant-<env>`, the function that runs agent code for the worker) in 5 minutes: the metric `AgentRunnerFailed` in `Citadel/Workflows`. A run is counted when the invoke raised (a throttle, a timeout, a connection error), the function answered with a function error, or the answer was not the version-1 envelope. An agent that fails inside a runner that answered normally is a node failure and is not counted here ([citadel-workflow-node-failure](#citadel-workflow-node-failure)).
 
 **This alarm replaces the alarm on the runner's own `Errors` metric.** The runner's process exits after every run (CIT-852). On the fixture run of 2026-12-18 the runner's `Errors` metric counted 1 per run (Sum 5 for 5 runs) and its log had one `Runtime.ExitError` line for every run, with every answer successful. That is one observation, and no test shows how Lambda treats that exit. Do not read the `Errors` metric or the `Runtime.ExitError` lines as failed runs unless a later observation says otherwise; the worker is the invoker and knows which runs failed, so it counts them.
 
@@ -571,9 +571,19 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 3. Check whether [citadel-agent-runner-throttles](#citadel-agent-runner-throttles) fired in the same window: a throttled invoke is counted here too.
 4. A workflow-node run that fails here is reported to the step runner as `node.failed`. The worker returns normally, so [citadel-worker-errors](#citadel-worker-errors) and the worker DLQ do not show it; check [citadel-workflow-node-failure](#citadel-workflow-node-failure).
 
+**After a deploy that changes the runner function (CIT-866), read-only.** Run it after one fixture run, with credentials that may read Lambda and CloudWatch Logs.
+
+1. `aws lambda get-function-configuration --function-name citadel-agent-runner-tenant-<env>`: `TenancyConfig.TenantIsolationMode` is `PER_TENANT`. `aws lambda get-function-concurrency` on it: `ReservedConcurrentExecutions` is 20.
+2. `aws lambda list-functions` for names that start with `citadel-agent-runner`: one function, the one with `tenant` in its name. The runner function of earlier deploys is deleted by CloudFormation when the deploy cleans up; its log group was created by Lambda, not by the stack, so it stays with no retention until someone sets one or deletes it.
+3. In the runner's log group `/aws/lambda/citadel-agent-runner-tenant-<env>`, search for `agent_run_tenant`: one line per run, and its `tenantId` is the fixture organisation's name as `runner_tenant.encode_tenant_id` writes it (capitals as `+` and the lower-case letter, any other character that is not a lower-case letter, a digit, `.`, `_` or `-` as `=` and two hexadecimal digits per byte, so `Default` is `+default`). A `tenantId` of `null` means Lambda delivered no tenant id with the event: stop and read [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md).
+4. With one run from a second organisation, its `agent_run_tenant` line has another `tenantId` and sits in a different log stream (a different execution environment) from the first organisation's runs. Same-organisation runs may share a stream.
+5. The worker's log has no `agent_runner_tenant_refused`, `TooManyRequestsException` or `InvalidParameterValueException` for these runs, and the runs succeeded.
+
 **Likely causes.**
 
 - A runner timeout (the function limit is 15 minutes) or a lost response.
+- The worker's log has `agent_runner_invoke_failed` with `TooManyRequestsException` (CIT-866): the runner has Lambda tenant isolation, and Lambda limits its tenant environments, active or idle, to 2,500 per 1,000 concurrent executions (documented). Read as linear in the reserved concurrency (derived), the reservation of 20 gives 50 environments, and each organisation that ran within an environment's idle time holds one. Above the limit the invoke is refused and the worker does not retry it, so the run fails with `AgentRunnerUnavailable` and is counted here. See [citadel-agent-runner-throttles](#citadel-agent-runner-throttles).
+- Every run fails at once with `InvalidParameterValueException` in the worker's `agent_runner_invoke_failed` line: the invoke named a tenant id and the function has no tenant isolation, or the function has it and the invoke named none. The function in this stack has it, so a worker that sends no tenant id, or a stack that was rolled back to the earlier runner function, is the cause. The worker refuses a run with no organisation itself (`agent_runner_tenant_refused`, `CredentialRefusal`) before it invokes anything.
 - A code regression in the runner host or the shared layer.
 - Every run fails at once with `AgentRunnerError ... AgentRunnerNotIsolated` in the worker's log (CIT-852): the function ran under the runtime's own loop, not the one-run bootstrap, and the host refuses to serve a second tenant in that process. Check the runner's configuration: `AWS_LAMBDA_EXEC_WRAPPER` must be `/var/task/agent_runner_wrapper.sh`, and the code package must hold `agent_runner_wrapper.sh` (executable) and `agent_runner_bootstrap.py`. A wrapper that does not recognise the runtime's start command logs `agent runner wrapper: unexpected runtime command` and the function fails to start; read the runtime command in the log and fix the wrapper. Do not remove the refusal in `agent_runner_host.lambda_handler` to get runs through: it is what keeps one tenant's credentials out of another tenant's reach.
 - The runner's log group holds `descendant_kill_incomplete` (level ERROR, CIT-867): when a run ended, the runner killed the agent's process tree in 20 passes that each found a process and one was still there, so the agent code keeps forking new processes. The line is not written for a process that forks and exits faster than the runner's listing of `/proc` can follow, so its absence does not prove that nothing outlived the run. `descendant_processes_killed` (WARNING, with the `WorkerStrayProcessesKilled` metric) names how many were killed. Match the time of the line with the runs listed in the triage steps above and review that agent's code.
@@ -590,13 +600,14 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 
 ## citadel-agent-runner-throttles
 
-**Symptom.** The agent runner Lambda was throttled at least once in 5 minutes. A throttled invoke is a failed run: it is not retried, so the node fails with `AgentRunnerUnavailable` and is not run later.
+**Symptom.** The agent runner Lambda was throttled at least once in 5 minutes. (A run refused above the runner's tenant environment limit is not known to show here: see the second check.) A throttled invoke is a failed run: it is not retried, so the node fails with `AgentRunnerUnavailable` and is not run later.
 
 **First checks.**
 
-1. In the Lambda console, compare the runner's `ConcurrentExecutions` with its reserved concurrency of 10. If it sits at 10, the reservation is the limit.
-2. If `ConcurrentExecutions` is below 10, the account concurrency quota is exhausted by other functions; check the account-wide `ConcurrentExecutions` against the quota.
-3. Check the worker queue's `ApproximateAgeOfOldestMessage` and [citadel-workflow-queue-wait](#citadel-workflow-queue-wait). The queue's maximum concurrency is 8, so a worker should not meet a full runner unless runs are overrunning (a runner can keep running after its worker timed out).
+1. In the Lambda console, compare the runner's `ConcurrentExecutions` with its reserved concurrency of 20. If it sits at 20, the reservation is the limit.
+2. If `ConcurrentExecutions` is below 20, the account concurrency quota is exhausted by other functions; check the account-wide `ConcurrentExecutions` against the quota.
+3. Check the worker's log for `agent_runner_invoke_failed` with `TooManyRequestsException` (CIT-866). The runner has Lambda tenant isolation, one environment per organisation, and Lambda limits a function's tenant environments, active or idle, to 2,500 per 1,000 concurrent executions (documented). Taken as linear in the reserved concurrency (derived, not documented), a reserved concurrency of 20 gives 50 environments. Count the organisations that ran in the last hour or so: if that is near 50, the limit is the cause, not concurrency. An invoke above the limit fails and is not retried; the failures alarm counts it. Whether it also counts in `Throttles` is not documented, so this alarm may not fire for it.
+4. Check the worker queue's `ApproximateAgeOfOldestMessage` and [citadel-workflow-queue-wait](#citadel-workflow-queue-wait). The queue's maximum concurrency is 8, so a worker should not meet a full runner unless runs are overrunning (a runner can keep running after its worker timed out).
 
 **Likely causes.**
 
@@ -606,7 +617,7 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 **Remediation.**
 
 1. Re-run the failed nodes after the load subsides.
-2. If load is sustained, raise the runner's reserved concurrency and the queue's maximum concurrency together (the queue's value stays two below the runner's). The reservation takes from the unreserved pool; AWS keeps 100 unreserved, so request a quota increase first if needed.
+2. If load is sustained, raise the runner's reserved concurrency (`AGENT_RUNNER_RESERVED_CONCURRENCY` in `backend/lib/arbiter-stack.ts`); it also raises the tenant environment limit, by 2.5 per unit (derived). Keep the queue's maximum concurrency below it. The reservation takes from the unreserved pool; AWS keeps 100 unreserved, so request a quota increase first if needed, and the account quota must be at least the sum of all reservations plus 100.
 3. Do not list `AgentRunnerUnavailable` in `retryableErrors` to hide throttling: a lost answer takes the same class, and the agent could run twice.
 
 **Escalation.** Record the peak `ConcurrentExecutions`, the account quota and the affected executions. The platform on-call engineer can raise concurrency; the arbiter service owner approves account-level quota requests.

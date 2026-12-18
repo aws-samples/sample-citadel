@@ -75,7 +75,7 @@ class TestRunAgentSubprocessProperties:
                 import index
 
                 with patch_subprocess_run(return_value=mock_result) as mock_run:
-                    index.run_agent_in_subprocess(request, creds, credential_mode='scoped' if creds else 'none')
+                    index.run_agent_in_subprocess(request, creds, credential_mode='scoped' if creds else 'none', tenant_org_id='org-test')
 
                     call_kwargs = mock_run.call_args[1]
                     child_env = call_kwargs['env']
@@ -120,7 +120,7 @@ class TestRunAgentSubprocessProperties:
                 import index
 
                 with patch_subprocess_run(return_value=mock_result):
-                    index.run_agent_in_subprocess(request, creds, credential_mode='scoped')
+                    index.run_agent_in_subprocess(request, creds, credential_mode='scoped', tenant_org_id='org-test')
 
                 # Verify parent env wasn't polluted with scoped creds
                 assert os.environ.get('AWS_ACCESS_KEY_ID') != creds['accessKeyId']
@@ -144,7 +144,7 @@ class TestRunAgentSubprocessProperties:
                 import index
 
                 with patch_subprocess_run(return_value=mock_result):
-                    result = index.run_agent_in_subprocess({}, None, credential_mode='none')
+                    result = index.run_agent_in_subprocess({}, None, credential_mode='none', tenant_org_id='org-test')
                     assert "could not be completed" in result
 
     def test_invalid_json_stdout_returns_raw(self):
@@ -165,7 +165,7 @@ class TestRunAgentSubprocessProperties:
                 import index
 
                 with patch_subprocess_run(return_value=mock_result):
-                    result = index.run_agent_in_subprocess({}, None, credential_mode='none')
+                    result = index.run_agent_in_subprocess({}, None, credential_mode='none', tenant_org_id='org-test')
                     assert result == "not json output"
 
     def test_empty_stdout_returns_no_output_message(self):
@@ -186,7 +186,7 @@ class TestRunAgentSubprocessProperties:
                 import index
 
                 with patch_subprocess_run(return_value=mock_result):
-                    result = index.run_agent_in_subprocess({}, None, credential_mode='none')
+                    result = index.run_agent_in_subprocess({}, None, credential_mode='none', tenant_org_id='org-test')
                     assert result == "Agent produced no output"
 
 
@@ -231,7 +231,7 @@ class TestRunAgentUsageSinkEnvelope:
                 index = self._fresh_index()
                 with patch_subprocess_run(return_value=mock_result):
                     sink = []
-                    result = index.run_agent_in_subprocess({}, None, usage_sink=sink, credential_mode='none')
+                    result = index.run_agent_in_subprocess({}, None, usage_sink=sink, credential_mode='none', tenant_org_id='org-test')
                     assert result == "ok"
                     assert sink == records
 
@@ -250,7 +250,7 @@ class TestRunAgentUsageSinkEnvelope:
             with patch('boto3.resource'), patch('boto3.client'):
                 index = self._fresh_index()
                 with patch_subprocess_run(return_value=mock_result):
-                    result = index.run_agent_in_subprocess({}, None, credential_mode='none')
+                    result = index.run_agent_in_subprocess({}, None, credential_mode='none', tenant_org_id='org-test')
                     assert result == "ok"
 
     def test_old_response_only_envelope_still_parses_usage_sink_stays_empty(self):
@@ -270,7 +270,7 @@ class TestRunAgentUsageSinkEnvelope:
                 index = self._fresh_index()
                 with patch_subprocess_run(return_value=mock_result):
                     sink = []
-                    result = index.run_agent_in_subprocess({}, None, usage_sink=sink, credential_mode='none')
+                    result = index.run_agent_in_subprocess({}, None, usage_sink=sink, credential_mode='none', tenant_org_id='org-test')
                     assert result == "legacy-ok"
                     assert sink == []
 
@@ -290,7 +290,7 @@ class TestRunAgentUsageSinkEnvelope:
                 index = self._fresh_index()
                 with patch_subprocess_run(return_value=mock_result):
                     sink = []
-                    result = index.run_agent_in_subprocess({}, None, usage_sink=sink, credential_mode='none')
+                    result = index.run_agent_in_subprocess({}, None, usage_sink=sink, credential_mode='none', tenant_org_id='org-test')
                     assert result == "plain text output"
                     assert sink == []
 
@@ -311,7 +311,7 @@ class TestRunAgentUsageSinkEnvelope:
                 index = self._fresh_index()
                 with patch_subprocess_run(return_value=mock_result):
                     sink = []
-                    result = index.run_agent_in_subprocess({}, None, usage_sink=sink, credential_mode='none')
+                    result = index.run_agent_in_subprocess({}, None, usage_sink=sink, credential_mode='none', tenant_org_id='org-test')
                     assert result == "ok"
                     assert sink == []
 
@@ -329,7 +329,7 @@ class TestRunAgentUsageSinkEnvelope:
             with patch('boto3.resource'), patch('boto3.client'):
                 index = self._fresh_index()
                 with patch_subprocess_run(return_value=mock_result):
-                    result = index.run_agent_in_subprocess({}, None, usage_sink=None, credential_mode='none')
+                    result = index.run_agent_in_subprocess({}, None, usage_sink=None, credential_mode='none', tenant_org_id='org-test')
                     assert result == "ok"
 
 

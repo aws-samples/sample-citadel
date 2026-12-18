@@ -34,7 +34,7 @@ _ENV = {
     'AGENT_BUCKET_NAME': 'test-bucket',
     'COMPLETION_BUS_NAME': 'citadel-agents-test',
     'EXECUTIONS_TABLE': 'citadel-executions-test',
-    'AGENT_RUNNER_FUNCTION': 'citadel-agent-runner-test',
+    'AGENT_RUNNER_FUNCTION': 'citadel-agent-runner-tenant-test',
 }
 
 _SCOPED = {
@@ -111,7 +111,7 @@ def runner(index, tmp_path):
     script.write_text(_CHILD)
     calls: list[dict] = []
 
-    def invoke(payload: bytes) -> dict:
+    def invoke(payload: bytes, tenant_id=None) -> dict:
         event = json.loads(payload)
         calls.append(event)
         return host.handle_event(event, None)
@@ -124,7 +124,8 @@ def runner(index, tmp_path):
 def _run(index, request=None, creds=None, mode='none', **kw):
     return index.run_agent_in_subprocess(
         request if request is not None else {'prompt': 'hi'},
-        creds, kw.pop('extra_env', None), credential_mode=mode, **kw)
+        creds, kw.pop('extra_env', None), credential_mode=mode,
+        tenant_org_id=kw.pop('tenant_org_id', 'org-test'), **kw)
 
 
 # ---------------------------------------------------------------------------
@@ -365,11 +366,12 @@ class TestInvoke:
         result = {'version': 1, 'returncode': 0, 'timedOut': False, 'stdout': '{}', 'stderr': '', 'outbox': None}
         client.invoke.return_value = _invoke_response(result)
         with patch.object(index, '_get_agent_runner_client', return_value=client):
-            assert index._invoke_agent_runner(b'{"version": 1}') == result
+            assert index._invoke_agent_runner(b'{"version": 1}', 'org-test') == result
         kwargs = client.invoke.call_args.kwargs
-        assert kwargs['FunctionName'] == 'citadel-agent-runner-test'
+        assert kwargs['FunctionName'] == 'citadel-agent-runner-tenant-test'
         assert kwargs['InvocationType'] == 'RequestResponse'
         assert kwargs['Payload'] == b'{"version": 1}'
+        assert kwargs['TenantId'] == 'org-test'  # CIT-866: the function has tenant isolation
 
     def test_client_waits_for_a_full_agent_run_and_never_retries(self):
         sys.modules.pop('index', None)
@@ -390,7 +392,7 @@ class TestInvoke:
             function_error='Unhandled')
         with patch.object(index, '_get_agent_runner_client', return_value=client):
             with pytest.raises(index.AgentExecutionError) as ei:
-                index._invoke_agent_runner(b'{"scopedCredentials": "SECRETVALUE"}')
+                index._invoke_agent_runner(b'{"scopedCredentials": "SECRETVALUE"}', 'org-test')
         assert ei.value.error_class == 'AgentRunnerError'
         assert 'AgentRunnerRequestError' in ei.value.message
         assert 'SECRETVALUE' not in ei.value.message
@@ -400,7 +402,7 @@ class TestInvoke:
         client.invoke.side_effect = RuntimeError('connection reset SECRETVALUE')
         with patch.object(index, '_get_agent_runner_client', return_value=client):
             with pytest.raises(index.AgentExecutionError) as ei:
-                index._invoke_agent_runner(b'{}')
+                index._invoke_agent_runner(b'{}', 'org-test')
         assert client.invoke.call_count == 1
         assert ei.value.error_class == 'AgentRunnerUnavailable'
 
@@ -409,7 +411,7 @@ class TestInvoke:
         client.invoke.return_value = {'StatusCode': 200, 'Payload': io.BytesIO(b'not json')}
         with patch.object(index, '_get_agent_runner_client', return_value=client):
             with pytest.raises(index.AgentExecutionError) as ei:
-                index._invoke_agent_runner(b'{}')
+                index._invoke_agent_runner(b'{}', 'org-test')
         assert ei.value.error_class == 'AgentRunnerBadResponse'
 
 
@@ -449,7 +451,7 @@ class TestRunnerFailureMetric:
             function_error='Unhandled')
         with patch.object(index, '_get_agent_runner_client', return_value=client):
             with pytest.raises(index.AgentExecutionError):
-                index._invoke_agent_runner(b'{}')
+                index._invoke_agent_runner(b'{}', 'org-test')
         docs = _failure_metric_docs(capsys.readouterr().out)
         assert len(docs) == 1
         assert docs[0]['AgentRunnerFailed'] == 1
@@ -463,7 +465,7 @@ class TestRunnerFailureMetric:
         client.invoke.side_effect = RuntimeError('connection reset')
         with patch.object(index, '_get_agent_runner_client', return_value=client):
             with pytest.raises(index.AgentExecutionError):
-                index._invoke_agent_runner(b'{}')
+                index._invoke_agent_runner(b'{}', 'org-test')
         assert len(_failure_metric_docs(capsys.readouterr().out)) == 1
 
     def test_a_non_json_payload_counts_one(self, index, capsys):
@@ -471,7 +473,7 @@ class TestRunnerFailureMetric:
         client.invoke.return_value = {'StatusCode': 200, 'Payload': io.BytesIO(b'not json')}
         with patch.object(index, '_get_agent_runner_client', return_value=client):
             with pytest.raises(index.AgentExecutionError):
-                index._invoke_agent_runner(b'{}')
+                index._invoke_agent_runner(b'{}', 'org-test')
         assert len(_failure_metric_docs(capsys.readouterr().out)) == 1
 
     def test_a_response_of_the_wrong_shape_counts_one(self, index, capsys):
@@ -493,7 +495,7 @@ class TestRunnerFailureMetric:
         client = MagicMock()
         client.invoke.return_value = _invoke_response(_good_envelope())
         with patch.object(index, '_get_agent_runner_client', return_value=client):
-            index._invoke_agent_runner(b'{}')
+            index._invoke_agent_runner(b'{}', 'org-test')
         assert _failure_metric_docs(capsys.readouterr().out) == []
 
     def test_an_agent_that_fails_is_not_a_runner_failure(self, index, capsys):
@@ -517,7 +519,7 @@ class TestRunnerFailureMetric:
         client.invoke.side_effect = RuntimeError('connection reset SECRETVALUE')
         with patch.object(index, '_get_agent_runner_client', return_value=client):
             with pytest.raises(index.AgentExecutionError):
-                index._invoke_agent_runner(b'{"scopedCredentials": "SECRETVALUE"}')
+                index._invoke_agent_runner(b'{"scopedCredentials": "SECRETVALUE"}', 'org-test')
         out = capsys.readouterr().out
         lines = _failure_log_lines(out)
         assert len(lines) == 1
@@ -537,7 +539,7 @@ class TestRunnerFailureMetric:
             client.invoke.return_value = {'StatusCode': 200, 'Payload': io.BytesIO(b'nope')}
         with patch.object(index, '_get_agent_runner_client', return_value=client):
             with pytest.raises(index.AgentExecutionError):
-                index._invoke_agent_runner(b'{}')
+                index._invoke_agent_runner(b'{}', 'org-test')
         assert [l['kind'] for l in _failure_log_lines(capsys.readouterr().out)] == [kind]
 
     def test_a_telemetry_failure_never_changes_the_error_the_run_fails_with(self, index):
@@ -546,7 +548,7 @@ class TestRunnerFailureMetric:
         with patch.object(index, '_get_agent_runner_client', return_value=client), \
              patch.object(index.emf_metrics, 'emit_count', side_effect=RuntimeError('emf')):
             with pytest.raises(index.AgentExecutionError) as ei:
-                index._invoke_agent_runner(b'{}')
+                index._invoke_agent_runner(b'{}', 'org-test')
         assert ei.value.error_class == 'AgentRunnerUnavailable'
 
 
@@ -643,7 +645,7 @@ def separate_runner_process(index, tmp_path, monkeypatch):
     scratch = tmp_path / 'runner-tmp'
     scratch.mkdir()
 
-    def invoke(payload: bytes) -> dict:
+    def invoke(payload: bytes, tenant_id=None) -> dict:
         env = {
             'PATH': os.environ.get('PATH', ''),
             'AWS_ACCESS_KEY_ID': 'RUNNERROLE-akid',
@@ -671,7 +673,7 @@ def separate_runner_process(index, tmp_path, monkeypatch):
 class TestAgentCodeNeverSeesTheWorkersCredentials:
     def _report(self, index):
         out = index.run_agent_in_subprocess(
-            {'prompt': 'probe'}, _SCOPED, None, credential_mode='scoped', raise_on_error=True)
+            {'prompt': 'probe'}, _SCOPED, None, credential_mode='scoped', raise_on_error=True, tenant_org_id='org-test')
         return json.loads(out)
 
     def test_child_holds_the_scoped_credentials_and_the_configuration_only(

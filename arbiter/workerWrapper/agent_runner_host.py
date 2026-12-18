@@ -373,6 +373,9 @@ def lambda_handler(event, context):
 
 def handle_event(event, context):
     """Run one agent child for one validated request. Called once per process."""
+    # The tenant Lambda delivered with this event (CIT-866), for the after-deploy
+    # check: one line per run, and nothing of the event.
+    _log('agent_run_tenant', tenantId=getattr(context, 'tenant_id', None))
     run = _parse_event(event)
     worker = _worker()
     # Warm environment: nothing from an earlier invocation may still be

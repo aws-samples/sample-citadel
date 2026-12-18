@@ -60,6 +60,7 @@ from credential_guard import (
     MODEL_NOT_ENABLED,
     NO_ORG,
     NO_REQUIRED_PERMISSIONS,
+    TENANT_ID_UNUSABLE,
     VEND_FAILED,
     VEND_REFUSED,
     build_agent_credential_env,
@@ -73,6 +74,8 @@ from credential_guard import (
 # refused by the Lambda sandbox with errno 1, so the worker could not start
 # (CIT-812).
 import agent_runner_host
+# The tenant id the runner is invoked with (CIT-866), co-deployed with this file.
+import runner_tenant
 
 import emf_metrics
 from supervisor_path_policy import (
@@ -2293,9 +2296,12 @@ def _drain_governance_outbox(
 # ---------------------------------------------------------------------------
 # Agent runner function (CIT-812)
 #
-# The agent child runs in ``citadel-agent-runner-<env>``, a function whose
-# execution role holds no data permissions. This process sends it the run and
-# reads back the child's exit status, output and queued governance findings.
+# The agent child runs in ``citadel-agent-runner-tenant-<env>``, a function
+# whose execution role holds no data permissions and which has Lambda tenant
+# isolation (CIT-866): every invoke names a tenant, the organisation of the run,
+# and Lambda never serves two organisations from one execution environment.
+# This process sends it the run and reads back the child's exit status, output
+# and queued governance findings.
 # ---------------------------------------------------------------------------
 AGENT_RUNNER_FUNCTION_ENV = 'AGENT_RUNNER_FUNCTION'
 # The child's own time limit (the function's limit is 15 minutes).
@@ -2400,8 +2406,13 @@ def _count_agent_runner_failure(kind: str) -> None:
                           'error': type(exc).__name__}))
 
 
-def _invoke_agent_runner(payload: bytes) -> dict:
+def _invoke_agent_runner(payload: bytes, tenant_id: str) -> dict:
     """Invoke the agent runner function once and return its parsed result.
+
+    ``tenant_id`` is the encoded organisation of the run
+    (``runner_tenant.encode_tenant_id``): the function has tenant isolation, so
+    Lambda refuses an invoke without it and serves each id from execution
+    environments of its own. This is the only call of the runner function.
 
     Never retried. Failure text names the error type only: the payload holds
     credentials and is never echoed.
@@ -2411,6 +2422,7 @@ def _invoke_agent_runner(payload: bytes) -> dict:
     try:
         response = _get_agent_runner_client().invoke(
             FunctionName=name, InvocationType='RequestResponse', Payload=payload,
+            TenantId=tenant_id,
         )
         raw = response['Payload'].read()
     except Exception as exc:  # noqa: BLE001 — any transport failure fails the run
@@ -2483,7 +2495,7 @@ def _store_runner_outbox(path: str, encoded: str) -> None:
         ) from None
 
 
-def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extra_env: dict | None = None, *, raise_on_error: bool = False, usage_sink: list | None = None, awaiting_sink: list | None = None, credential_mode: str) -> str:
+def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extra_env: dict | None = None, *, raise_on_error: bool = False, usage_sink: list | None = None, awaiting_sink: list | None = None, credential_mode: str, tenant_org_id) -> str:
     """
     Run the agent code in the agent runner function and return its answer.
 
@@ -2536,6 +2548,14 @@ def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extr
     the child held a tool call for approval, its envelope carries
     ``awaitingApproval`` and the sanitised calls are appended to the sink, so
     the signal recorded inside the child reaches the caller.
+
+    ``tenant_org_id`` (CIT-866) is required: the organisation of the run, from
+    the run's own server-side record (the execution row of a workflow node, the
+    ``orgId`` the Supervisor stamped on a task dispatch), never from the agent,
+    its code, its configuration or the run's input. It becomes the Lambda tenant
+    id of the runner invoke. A run with no organisation, or one that cannot be
+    written as a tenant id, is refused with ``CredentialRefusal`` before any
+    client is built or invoke made: no default organisation stands in for it.
     """
 
     # Refuse before anything is sent: a scoped-mode request with no usable
@@ -2548,6 +2568,16 @@ def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extr
     elif credential_mode == 'none':
         print("Subprocess will run credential-less (explicit no-cloud sentinel)")
 
+    try:
+        tenant_id = runner_tenant.encode_tenant_id(tenant_org_id)
+    except ValueError as exc:
+        reason = NO_ORG if not (isinstance(tenant_org_id, str) and tenant_org_id.strip()) \
+            else TENANT_ID_UNUSABLE
+        print(json.dumps({'level': 'ERROR', 'component': 'WorkerWrapper',
+                          'action': 'agent_runner_tenant_refused', 'reason': reason,
+                          'error': str(exc)}))
+        raise CredentialRefusal(reason) from None
+
     _agent_runner_function_name()  # fail fast; never fall back to running in-process
 
     # Governance and config overrides (stepConstraints, appConfig, modelOverride).
@@ -2557,7 +2587,7 @@ def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extr
     payload = _build_agent_runner_payload(
         request, scoped_credentials, extra_env, credential_mode,
     )
-    result = _invoke_agent_runner(payload)
+    result = _invoke_agent_runner(payload, tenant_id)
     _validate_agent_runner_result(result)
 
     # The child's queued governance findings come back in the response; put
@@ -3249,6 +3279,38 @@ def _resolve_execution_org_id(execution_id: str) -> str:
     return fallback if isinstance(fallback, str) and fallback else ''
 
 
+def _resolve_run_tenant_org_id(execution_id: str) -> str:
+    """The organisation of a workflow-node run, for the runner's tenant id
+    (CIT-866). ``''`` when there is none.
+
+    Read from the ``EXECUTIONS_TABLE`` row keyed by ``executionId``, the same
+    server-side source as ``_resolve_execution_org_id`` and never from the
+    dispatch payload, the agent record, the agent's code or the run's input.
+    Unlike ``_resolve_execution_org_id`` it has no fallback: an execution row
+    without an organisation, an unreadable row or an unset table gives ``''``,
+    and ``run_agent_in_subprocess`` refuses the run. ``RELEASE_DEFAULT_ORG_ID``
+    names a deployment-wide release seam, so using it would put every run
+    without an organisation into one shared tenant. Never raises.
+    """
+    table_name = os.environ.get('EXECUTIONS_TABLE')
+    if not (table_name and execution_id):
+        return ''
+    try:
+        resp = _get_dynamodb().Table(table_name).get_item(Key={'executionId': execution_id})
+        org_id = (resp.get('Item') or {}).get('orgId')
+        if isinstance(org_id, str) and org_id.strip():
+            return org_id
+    except Exception as exc:  # noqa: BLE001 - no organisation means the run is refused
+        print(json.dumps({
+            'level': 'WARN',
+            'component': 'WorkerWrapper',
+            'action': 'runner_tenant_org_resolve_failed',
+            'executionId': execution_id,
+            'error': str(exc),
+        }))
+    return ''
+
+
 #: CIT-123 slice 5 (scope A, interim): a compensation ``tool`` is resolved by
 #: exact name from this REGISTRY, never by loading an agent's S3 module (that
 #: loader resolves tools for an AGENT TURN inside the subprocess — a
@@ -3726,6 +3788,9 @@ def _process_workflow_node(event, message_attributes=None):
                     msg.input, scoped_credentials, extra_env, raise_on_error=True,
                     usage_sink=usage_sink, awaiting_sink=awaiting_sink,
                     credential_mode=credential_mode,
+                    # CIT-866: the runner's tenant is the execution row's own
+                    # organisation, with no fallback to a default one.
+                    tenant_org_id=_resolve_run_tenant_org_id(msg.execution_id),
                 )
             finally:
                 # Identity is built before the snapshot is removed: the scope
@@ -4153,6 +4218,8 @@ def process_event(event, context, message_attributes=None):
     response = run_agent_in_subprocess(
         request, scoped_credentials, extra_env if extra_env else None,
         usage_sink=usage_sink, credential_mode=credential_mode,
+        # CIT-866: the organisation the Supervisor stamped on the dispatch.
+        tenant_org_id=org_id,
     )
     print(f"agent response: {response}")
 

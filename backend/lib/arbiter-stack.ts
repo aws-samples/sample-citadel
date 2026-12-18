@@ -221,6 +221,28 @@ export function buildStripLayerPackagesHook(): import("@aws-cdk/aws-lambda-pytho
 // in the deployed asset whatever the bundler does with file modes.
 const AGENT_RUNNER_WRAPPER_FILE = "agent_runner_wrapper.sh";
 const AGENT_RUNNER_WRAPPER_PATH = `/var/task/${AGENT_RUNNER_WRAPPER_FILE}`;
+// The runner's reserved concurrency (CIT-866, item 4 of decision D37). Lambda
+// limits the tenant environments of a function, active or idle, to 2,500 per
+// 1,000 concurrent executions (documented: Lambda developer guide, tenant
+// isolation troubleshooting). Taken as linear in the reservation, which is
+// derived and not documented, that is 2.5 per reserved execution: 25 at the
+// reservation of 10 the runner had before tenant isolation, 50 at 20. The
+// runner keeps one environment per organisation that ran lately, so the limit
+// is the number of organisations that can run within one environment's idle
+// time. Dev had 12 organisations when this was set. The worker's queue runs at
+// most 8 workers at once, so the reservation is far above what runs
+// concurrently; it is sized by the environment limit, and it takes 20 from the
+// account's unreserved pool (AWS keeps 100 unreserved, so the account quota
+// must be at least 120). Above the limit an invoke fails with
+// TooManyRequestsException (documented) and the worker does not retry it (a
+// retry could run the agent twice): the run fails with AgentRunnerUnavailable
+// and the worker counts it in AgentRunnerFailed, which the failures alarm
+// reads. Whether the refusal also counts in the runner's Throttles metric is
+// not documented, so that alarm may not fire for it.
+export const AGENT_RUNNER_RESERVED_CONCURRENCY = 20;
+// The worker queue's event source runs at most this many workers at once, so
+// at most this many runs call the runner together.
+export const AGENT_RUNNER_QUEUE_MAX_CONCURRENCY = 8;
 
 /**
  * The runner's bundling hooks: the shared layer-package strip, then `chmod 755`
@@ -1929,17 +1951,33 @@ export class ArbiterStack extends cdk.Stack {
     // fails loudly instead of bringing the shared process back. Cost: every run
     // is a cold start of this function.
     //
-    // Capacity (CIT-814, consensus decision D12 option A): the runner is
-    // reserved 10 concurrent executions and the worker queue's event source
-    // runs at most 8 workers at once, so two runner slots stay free for a
-    // runner that is still finishing after its worker timed out. The
-    // reservation is a ceiling and also keeps agent runs from using up the
-    // account pool the resolvers share; it takes 10 from the pool (the
-    // account's concurrency quota must be at least 110: AWS keeps 100
-    // unreserved). A ninth run waits in the queue. Staging and production
-    // need their own numbers.
+    // Tenant isolation (CIT-866, consensus decision D37, option D2): the
+    // function is created with tenant isolation per tenant. Lambda then gives
+    // every tenant id its own execution environments and never reuses one for
+    // another tenant id, and refuses an invoke that names none. The worker
+    // names the organisation of the run as the tenant id on every invoke
+    // (arbiter/workerWrapper/runner_tenant.py, index.py). The property is
+    // `tenancyConfig` of the installed aws-cdk-lib (2.279.0, CfnFunction
+    // `TenancyConfig`), not an override. Lambda cannot enable the mode on an
+    // existing function (CloudFormation: update requires replacement), and a
+    // function with a fixed name is replaced only under a new name, so the
+    // runner is `citadel-agent-runner-tenant-<env>`; CloudFormation removes the
+    // old `citadel-agent-runner-<env>` when the deploy cleans up. The worker's
+    // AGENT_RUNNER_FUNCTION and its invoke grant follow the new function in this
+    // stack, and the alarms read it. Lambda does not allow the mode together
+    // with SnapStart, provisioned concurrency or a function URL: the runner has
+    // none of them and the tests fail if one is added. What it does not close:
+    // agents of one organisation still share an execution environment (RR-28).
+    //
+    // Capacity (CIT-814, consensus decision D12 option A, raised by CIT-866):
+    // see AGENT_RUNNER_RESERVED_CONCURRENCY. The worker queue's event source
+    // runs at most 8 workers at once, so slots stay free for a runner that is
+    // still finishing after its worker timed out. The reservation is a ceiling
+    // and also keeps agent runs from using up the account pool the resolvers
+    // share. Staging and production need their own numbers.
     const agentRunnerLambda = makePythonFunction(this, "AgentRunner", {
-      functionName: `citadel-agent-runner-${props.environment}`,
+      functionName: `citadel-agent-runner-tenant-${props.environment}`,
+      tenancyConfig: lambda.TenancyConfig.PER_TENANT,
       runtime: PYTHON_RUNTIME,
       architecture: LAMBDA_ARCHITECTURE,
       entry: path.join(ARBITER_ROOT, "workerWrapper"),
@@ -1956,7 +1994,7 @@ export class ArbiterStack extends cdk.Stack {
       environment: { AWS_LAMBDA_EXEC_WRAPPER: AGENT_RUNNER_WRAPPER_PATH },
       timeout: cdk.Duration.minutes(15),
       memorySize: 1024,
-      reservedConcurrentExecutions: 10,
+      reservedConcurrentExecutions: AGENT_RUNNER_RESERVED_CONCURRENCY,
     });
     // The only principal that may invoke the runner, on exactly its ARN (no
     // `:*` qualifier wildcard; the worker invokes it by name). No resource
@@ -2025,7 +2063,7 @@ export class ArbiterStack extends cdk.Stack {
       new SqsEventSource(workerAgentQueue, {
         batchSize: 1, // Process one message at a time
         reportBatchItemFailures: true, // Enable partial batch responses
-        maxConcurrency: 8, // CIT-814: below the runner's reserved 10
+        maxConcurrency: AGENT_RUNNER_QUEUE_MAX_CONCURRENCY, // CIT-814: below the runner's reservation
       }),
     );
 
@@ -3748,7 +3786,10 @@ export class ArbiterStack extends cdk.Stack {
     // run the agent twice), so a failure is a failed run, not a delayed one.
     //
     // The throttle alarm stays: it says why when the invoke failed because
-    // the runner was throttled, which the metric counts too. Same pattern as
+    // the runner was throttled, which the metric counts too. An invoke refused
+    // above the tenant environment limit (TooManyRequestsException, CIT-866)
+    // fails the run and is counted by `AgentRunnerFailed` for certain; whether
+    // it also counts as a throttle is not documented. Same pattern as
     // the alarm above: 5-minute period, 1 evaluation, NOT_BREACHING.
     operationalAlarms.push(
       new cloudwatch.Alarm(this, "AgentRunnerFailureAlarm", {
