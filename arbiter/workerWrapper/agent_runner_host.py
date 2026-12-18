@@ -422,5 +422,6 @@ def _run(run: _Run, context, worker) -> dict:
     }
     _log('agent_child_finished', returncode=returncode, timedOut=timed_out,
          stdoutBytes=len(stdout), stderrChars=len(stderr),
-         durationMs=int((time.monotonic() - started) * 1000))
+         durationMs=int((time.monotonic() - started) * 1000),
+         hostPid=os.getpid())
     return _fit_response(result)

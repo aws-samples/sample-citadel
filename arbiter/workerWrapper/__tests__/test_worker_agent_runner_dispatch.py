@@ -414,6 +414,143 @@ class TestInvoke:
 
 
 # ---------------------------------------------------------------------------
+# The runner-failure metric (CIT-872)
+# ---------------------------------------------------------------------------
+#
+# The runner process exits after every run (CIT-852), so Lambda's own Errors
+# metric for the runner counts every run and says nothing about a failed one.
+# The worker is the invoker: it counts the runs the runner itself failed.
+
+def _failure_metric_docs(out: str) -> list[dict]:
+    docs = []
+    for line in out.splitlines():
+        if line.startswith('{') and '"_aws"' in line:
+            doc = json.loads(line)
+            if 'AgentRunnerFailed' in doc:
+                docs.append(doc)
+    return docs
+
+
+def _failure_log_lines(out: str) -> list[dict]:
+    return [json.loads(line) for line in out.splitlines()
+            if line.startswith('{') and '"agent_runner_failed"' in line]
+
+
+def _good_envelope() -> dict:
+    return {'version': 1, 'returncode': 0, 'timedOut': False, 'stderr': '',
+            'stdout': json.dumps({'response': 'r', 'usage': []}), 'outbox': None}
+
+
+class TestRunnerFailureMetric:
+    def test_a_function_error_counts_one_failed_runner_run(self, index, capsys):
+        client = MagicMock()
+        client.invoke.return_value = _invoke_response(
+            {'errorType': 'AgentRunnerRequestError', 'errorMessage': 'bad'},
+            function_error='Unhandled')
+        with patch.object(index, '_get_agent_runner_client', return_value=client):
+            with pytest.raises(index.AgentExecutionError):
+                index._invoke_agent_runner(b'{}')
+        docs = _failure_metric_docs(capsys.readouterr().out)
+        assert len(docs) == 1
+        assert docs[0]['AgentRunnerFailed'] == 1
+        metrics = docs[0]['_aws']['CloudWatchMetrics'][0]
+        assert metrics['Namespace'] == 'Citadel/Workflows'
+        assert metrics['Metrics'] == [{'Name': 'AgentRunnerFailed', 'Unit': 'Count'}]
+        assert metrics['Dimensions'] == [[]]
+
+    def test_a_failed_invoke_call_counts_one(self, index, capsys):
+        client = MagicMock()
+        client.invoke.side_effect = RuntimeError('connection reset')
+        with patch.object(index, '_get_agent_runner_client', return_value=client):
+            with pytest.raises(index.AgentExecutionError):
+                index._invoke_agent_runner(b'{}')
+        assert len(_failure_metric_docs(capsys.readouterr().out)) == 1
+
+    def test_a_non_json_payload_counts_one(self, index, capsys):
+        client = MagicMock()
+        client.invoke.return_value = {'StatusCode': 200, 'Payload': io.BytesIO(b'not json')}
+        with patch.object(index, '_get_agent_runner_client', return_value=client):
+            with pytest.raises(index.AgentExecutionError):
+                index._invoke_agent_runner(b'{}')
+        assert len(_failure_metric_docs(capsys.readouterr().out)) == 1
+
+    def test_a_response_of_the_wrong_shape_counts_one(self, index, capsys):
+        with patch.object(index, '_invoke_agent_runner', return_value={'version': 2}):
+            with pytest.raises(index.AgentExecutionError):
+                _run(index)
+        assert len(_failure_metric_docs(capsys.readouterr().out)) == 1
+
+    def test_an_outbox_that_is_not_base64_counts_one(self, index, capsys, tmp_path):
+        outbox = tmp_path / 'outbox.jsonl'
+        outbox.write_text('')
+        out = dict(_good_envelope(), outbox='***')
+        with patch.object(index, '_invoke_agent_runner', return_value=out):
+            with pytest.raises(index.AgentExecutionError):
+                _run(index, extra_env={'CITADEL_GOVERNANCE_FINDINGS_OUTBOX': str(outbox)})
+        assert len(_failure_metric_docs(capsys.readouterr().out)) == 1
+
+    def test_a_good_answer_counts_nothing(self, index, capsys):
+        client = MagicMock()
+        client.invoke.return_value = _invoke_response(_good_envelope())
+        with patch.object(index, '_get_agent_runner_client', return_value=client):
+            index._invoke_agent_runner(b'{}')
+        assert _failure_metric_docs(capsys.readouterr().out) == []
+
+    def test_an_agent_that_fails_is_not_a_runner_failure(self, index, capsys):
+        # The runner answered normally; the child exited non-zero. The runner
+        # did its job, so this is a node failure, not a runner failure.
+        out = dict(_good_envelope(), returncode=7, stdout='')
+        with patch.object(index, '_invoke_agent_runner', return_value=out):
+            with pytest.raises(index.AgentExecutionError):
+                _run(index, raise_on_error=True)
+        assert _failure_metric_docs(capsys.readouterr().out) == []
+
+    def test_a_payload_over_the_invoke_limit_is_not_a_runner_failure(self, index, capsys, monkeypatch):
+        monkeypatch.setattr(index, 'AGENT_RUNNER_MAX_REQUEST_BYTES', 10)
+        with pytest.raises(index.AgentExecutionError) as ei:
+            _run(index)
+        assert ei.value.error_class == 'AgentRunnerPayloadTooLarge'
+        assert _failure_metric_docs(capsys.readouterr().out) == []
+
+    def test_the_log_line_names_the_kind_and_holds_no_payload_text(self, index, capsys):
+        client = MagicMock()
+        client.invoke.side_effect = RuntimeError('connection reset SECRETVALUE')
+        with patch.object(index, '_get_agent_runner_client', return_value=client):
+            with pytest.raises(index.AgentExecutionError):
+                index._invoke_agent_runner(b'{"scopedCredentials": "SECRETVALUE"}')
+        out = capsys.readouterr().out
+        lines = _failure_log_lines(out)
+        assert len(lines) == 1
+        assert lines[0]['kind'] == 'unavailable'
+        assert lines[0]['metric'] == 'AgentRunnerFailed'
+        assert 'SECRETVALUE' not in out
+
+    @pytest.mark.parametrize('how, kind', [
+        ('function_error', 'function_error'),
+        ('not_json', 'bad_response'),
+    ])
+    def test_the_kind_tells_the_failures_apart(self, index, capsys, how, kind):
+        client = MagicMock()
+        if how == 'function_error':
+            client.invoke.return_value = _invoke_response({'errorType': 'X'}, function_error='Unhandled')
+        else:
+            client.invoke.return_value = {'StatusCode': 200, 'Payload': io.BytesIO(b'nope')}
+        with patch.object(index, '_get_agent_runner_client', return_value=client):
+            with pytest.raises(index.AgentExecutionError):
+                index._invoke_agent_runner(b'{}')
+        assert [l['kind'] for l in _failure_log_lines(capsys.readouterr().out)] == [kind]
+
+    def test_a_telemetry_failure_never_changes_the_error_the_run_fails_with(self, index):
+        client = MagicMock()
+        client.invoke.side_effect = RuntimeError('boom')
+        with patch.object(index, '_get_agent_runner_client', return_value=client), \
+             patch.object(index.emf_metrics, 'emit_count', side_effect=RuntimeError('emf')):
+            with pytest.raises(index.AgentExecutionError) as ei:
+                index._invoke_agent_runner(b'{}')
+        assert ei.value.error_class == 'AgentRunnerUnavailable'
+
+
+# ---------------------------------------------------------------------------
 # End to end across a real process boundary
 # ---------------------------------------------------------------------------
 

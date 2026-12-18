@@ -24,7 +24,7 @@ Arbiter
 - [citadel-fabricator-stale-pending-claim](#citadel-fabricator-stale-pending-claim)
 - [citadel-governance-mode-unresolved](#citadel-governance-mode-unresolved)
 - [citadel-worker-errors](#citadel-worker-errors)
-- [citadel-agent-runner-errors](#citadel-agent-runner-errors)
+- [citadel-agent-runner-failures](#citadel-agent-runner-failures)
 - [citadel-agent-runner-throttles](#citadel-agent-runner-throttles)
 - [citadel-offfrontier-escalations](#citadel-offfrontier-escalations)
 
@@ -555,22 +555,23 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 
 **Escalation.** Record the worker agent ids, the tool or integration involved, and the affected executions. The platform on-call engineer triages; the owning team of the failing integration or data store fixes it; the arbiter service owner approves redrive for NEEDS-RECONCILE consumers.
 
-<a id="citadel-agent-runner-errors"></a>
+<a id="citadel-agent-runner-failures"></a>
 
-## citadel-agent-runner-errors
+## citadel-agent-runner-failures
 
-**Symptom.** The agent runner Lambda (`citadel-agent-runner-<env>`, the function that runs agent code for the worker) reported 3 or more errors in 5 minutes. Agent runs are failing inside the runner.
+**Symptom.** The worker counted at least one failed run of the agent runner Lambda (`citadel-agent-runner-<env>`, the function that runs agent code for the worker) in 5 minutes: the metric `AgentRunnerFailed` in `Citadel/Workflows`. A run is counted when the invoke raised (a throttle, a timeout, a connection error), the function answered with a function error, or the answer was not the version-1 envelope. An agent that fails inside a runner that answered normally is a node failure and is not counted here ([citadel-workflow-node-failure](#citadel-workflow-node-failure)).
+
+**This alarm replaces the alarm on the runner's own `Errors` metric.** The runner's process exits after every run (CIT-852). On the fixture run of 2026-12-18 the runner's `Errors` metric counted 1 per run (Sum 5 for 5 runs) and its log had one `Runtime.ExitError` line for every run, with every answer successful. That is one observation, and no test shows how Lambda treats that exit. Do not read the `Errors` metric or the `Runtime.ExitError` lines as failed runs unless a later observation says otherwise; the worker is the invoker and knows which runs failed, so it counts them.
 
 **First checks.**
 
-1. Run the shared Lambda error query against the agent runner's log group.
-2. In the worker's log group, search for `AgentRunnerUnavailable`, `AgentRunnerError` and `AgentRunnerBadResponse` to see which executions and nodes were hit.
-3. Check whether [citadel-agent-runner-throttles](#citadel-agent-runner-throttles) fired in the same window.
+1. In the worker's log group, search for `agent_runner_failed`. Its `kind` is `unavailable` (the invoke raised), `function_error` or `bad_response`. Also search for `AgentRunnerUnavailable`, `AgentRunnerError` and `AgentRunnerBadResponse` to see which executions and nodes were hit.
+2. For `function_error`, the worker's `agent_runner_function_error` line names the error type. Read the runner's log group for the same time and look past the `Runtime.ExitError` lines that the fixture run of 2026-12-18 showed for every run.
+3. Check whether [citadel-agent-runner-throttles](#citadel-agent-runner-throttles) fired in the same window: a throttled invoke is counted here too.
 4. A workflow-node run that fails here is reported to the step runner as `node.failed`. The worker returns normally, so [citadel-worker-errors](#citadel-worker-errors) and the worker DLQ do not show it; check [citadel-workflow-node-failure](#citadel-workflow-node-failure).
 
 **Likely causes.**
 
-- Agent code raising or exceeding its 840 s limit.
 - A runner timeout (the function limit is 15 minutes) or a lost response.
 - A code regression in the runner host or the shared layer.
 - Every run fails at once with `AgentRunnerError ... AgentRunnerNotIsolated` in the worker's log (CIT-852): the function ran under the runtime's own loop, not the one-run bootstrap, and the host refuses to serve a second tenant in that process. Check the runner's configuration: `AWS_LAMBDA_EXEC_WRAPPER` must be `/var/task/agent_runner_wrapper.sh`, and the code package must hold `agent_runner_wrapper.sh` (executable) and `agent_runner_bootstrap.py`. A wrapper that does not recognise the runtime's start command logs `agent runner wrapper: unexpected runtime command` and the function fails to start; read the runtime command in the log and fix the wrapper. Do not remove the refusal in `agent_runner_host.lambda_handler` to get runs through: it is what keeps one tenant's credentials out of another tenant's reach.

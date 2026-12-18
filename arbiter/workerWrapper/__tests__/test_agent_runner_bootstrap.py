@@ -382,7 +382,7 @@ def _runner_event(secret: str) -> dict:
     }
 
 
-def _run_runner_process(tmp_path, driver, child_source, event):
+def _run_runner_process(tmp_path, driver, child_source, event, log_sink=None):
     """One runner process, as Lambda starts one: a new interpreter that is
     handed one event by a fake Runtime API (with a second one waiting)."""
     child = tmp_path / 'child.py'
@@ -397,6 +397,8 @@ def _run_runner_process(tmp_path, driver, child_source, event):
             env=env, capture_output=True, text=True, timeout=120,
         )
     assert done.returncode == 0, done.stderr
+    if log_sink is not None:
+        log_sink.append(done.stdout)
     assert len(api.gets()) == 1, 'the process asked for a second event'
     (_m, path, body, _h), = api.posts()
     assert path.endswith('/run-1/response'), path
@@ -417,6 +419,22 @@ class TestAcrossProcesses:
         assert report['readable'] is True
         assert report['found'][_SECOND_PATTERN] is True, 'control: the scan must see this run\'s own secret'
         assert report['found'][_FIRST_PATTERN] is False
+
+    def test_each_run_logs_the_pid_of_its_own_runner_process(self, tmp_path):
+        # CIT-872: the after-deploy check reads one pid per run from the
+        # runner's log group; two runs in two processes log two pids.
+        logs: list[str] = []
+        _run_runner_process(tmp_path, _DRIVER, _TRIVIAL_CHILD, _runner_event(_FIRST_SECRET), logs)
+        _run_runner_process(tmp_path, _DRIVER, _TRIVIAL_CHILD, _runner_event(_SECOND_SECRET), logs)
+        pids = []
+        for out in logs:
+            lines = [json.loads(line) for line in out.splitlines()
+                     if line.startswith('{') and '"agent_child_finished"' in line]
+            assert len(lines) == 1
+            assert isinstance(lines[0]['hostPid'], int) and not isinstance(lines[0]['hostPid'], bool)
+            pids.append(lines[0]['hostPid'])
+        assert pids[0] != pids[1]
+        assert os.getpid() not in pids
 
     def test_the_second_runs_agent_child_cannot_read_the_first_runs_credentials(self, tmp_path):
         _run_runner_process(tmp_path, _DRIVER, _PROBE, _runner_event(_FIRST_SECRET))

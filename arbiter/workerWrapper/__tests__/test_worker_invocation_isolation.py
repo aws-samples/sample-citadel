@@ -255,6 +255,8 @@ class TestStrayProcessSweep:
         assert emf_metrics.METRIC_UNBOUND_AGENT_CODE_REFUSED == (
             mc.METRIC_UNBOUND_AGENT_CODE_REFUSED
         )
+        assert mc.METRIC_AGENT_RUNNER_FAILED == 'AgentRunnerFailed'
+        assert emf_metrics.METRIC_AGENT_RUNNER_FAILED == mc.METRIC_AGENT_RUNNER_FAILED
         assert emf_metrics.GOVERNANCE_METRIC_NAMESPACE == mc.GOVERNANCE_METRIC_NAMESPACE
         assert emf_metrics.METRIC_CONSTITUTION_TABLE_MISMATCH == (
             mc.METRIC_CONSTITUTION_TABLE_MISMATCH

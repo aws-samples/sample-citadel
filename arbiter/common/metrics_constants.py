@@ -66,6 +66,17 @@ METRIC_RETRY_GOVERNANCE_SMELL = 'RetryGovernanceSmell'
 # non-zero value means agent code tried to outlive its invocation.
 METRIC_WORKER_STRAY_PROCESSES_KILLED = 'WorkerStrayProcessesKilled'
 
+# Agent runner (CIT-872, Count, no dimension): runs the agent runner function
+# itself failed, counted by the worker that invokes it: the invoke raised
+# (including a throttle), the function answered with a function error, or the
+# answer was not the version-1 envelope. A child that exits non-zero inside a
+# runner that answered normally is a node failure, not a runner failure. The
+# runner's process exits after every run (CIT-852) and on dev Lambda's own
+# ``Errors`` metric for it counted 1 per run (Sum 5 for 5 runs; observed once,
+# 2026-12-18), so it does not measure failed runs; the alarm reads this metric
+# instead.
+METRIC_AGENT_RUNNER_FAILED = 'AgentRunnerFailed'
+
 # Agent code key binding (CIT-750, Count): the worker refused to load agent
 # code because the record carries no ``codeKey`` and ``codeSha256`` (or no
 # record id). Nothing is read from S3 in that case, and in particular never from
