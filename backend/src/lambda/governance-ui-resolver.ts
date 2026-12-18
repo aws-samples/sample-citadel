@@ -72,7 +72,10 @@ import {
   parseTrustPolicyPrincipals,
   projectInlinePolicyDocument,
   extractCrossAccountRoleArn,
+  roleNameFromArn,
+  type FetchTrustPathHopOptions,
 } from "../utils/trust-path";
+import { isSameAccountIamArn } from "../utils/arn-safety";
 // Re-export the pure trust-path helpers from their original module path so
 // existing importers (governance-ui-resolver.test.ts) keep working unchanged.
 // The IAM-fetch + hop projection now lives in ../utils/trust-path; getTrustPath
@@ -6856,10 +6859,46 @@ async function buildHop(
   arn: string,
   scope: string,
   notes: string[],
+  options: FetchTrustPathHopOptions = {},
 ): Promise<TrustPathRoleProjected> {
-  const result = await fetchTrustPathHop(iam, arn, scope);
+  const result = await fetchTrustPathHop(iam, arn, scope, undefined, options);
   for (const note of result.notes) notes.push(note);
   return result.hop;
+}
+
+/** Note emitted for a tenant's role that lives outside the platform account. */
+const CROSS_ACCOUNT_NOT_INSPECTABLE_NOTE =
+  "cross-account role not inspectable from this account (CIT-652 hop)";
+
+/**
+ * The cross-account hop (CIT-870). IAM resolves GetRole by role NAME inside
+ * the account of the client, so asking it about a role of another account
+ * answers with a same-named role of the platform account and the report would
+ * show that role's trust policy and inline policy as the tenant's. A role that
+ * is not an IAM role ARN of the platform account is therefore never looked up:
+ * the hop carries the recorded ARN, no policy, and a note. A role of the
+ * platform account is looked up with the ARN IAM returns required to equal the
+ * recorded one.
+ */
+async function buildCrossAccountHop(
+  arn: string,
+  platformAccountId: string,
+  notes: string[],
+): Promise<TrustPathRoleProjected> {
+  if (!isSameAccountIamArn(arn, platformAccountId)) {
+    notes.push(CROSS_ACCOUNT_NOT_INSPECTABLE_NOTE);
+    return {
+      arn,
+      name: roleNameFromArn(arn),
+      scope: "cross-account",
+      trustPolicyPrincipals: [],
+      inlinePolicy: [],
+      inlinePolicyName: null,
+      totalActions: 0,
+      totalResources: 0,
+    };
+  }
+  return buildHop(arn, "cross-account", notes, { requireArnMatch: true });
 }
 
 /**
@@ -7017,7 +7056,11 @@ async function getTrustPath(
   // --- Optional Hop 2: cross-account role -----------------------------
   const crossAccountRoleArn = extractCrossAccountRoleArn(record);
   if (crossAccountRoleArn) {
-    const hop = await buildHop(crossAccountRoleArn, "cross-account", notes);
+    const hop = await buildCrossAccountHop(
+      crossAccountRoleArn,
+      accountId,
+      notes,
+    );
     hops.push(hop);
   }
 
