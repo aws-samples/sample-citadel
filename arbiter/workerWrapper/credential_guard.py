@@ -32,6 +32,11 @@ NO_REQUIRED_PERMISSIONS = "NO_REQUIRED_PERMISSIONS"
 VEND_FAILED = "VEND_FAILED"
 VEND_REFUSED = "VEND_REFUSED"
 NO_ORG = "NO_ORG"
+# The run's organisation cannot be written as a Lambda tenant id (CIT-866): the
+# name is longer than the service's 256 characters allow once encoded. The run
+# is refused rather than given a cut or hashed id that two organisations could
+# share.
+TENANT_ID_UNUSABLE = "TENANT_ID_UNUSABLE"
 # A workflow node's ``modelOverride`` names a model that is missing from, or
 # not ``enabled`` in, the model catalog (or the catalog could not be read).
 MODEL_NOT_ENABLED = "MODEL_NOT_ENABLED"

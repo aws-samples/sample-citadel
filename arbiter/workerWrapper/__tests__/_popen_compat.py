@@ -56,15 +56,20 @@ def patch_subprocess_run(return_value=None, side_effect=None, *, worker=None):
 
     host = index.agent_runner_host  # the module the worker under test imported
 
-    def _invoke_runner(payload):
+    def _invoke_runner(payload, tenant_id=None):
         try:
             result = host.handle_event(json.loads(payload), None)
         except (host.AgentRunnerRequestError, host.AgentRunnerResponseTooLarge) as exc:
             raise index.AgentExecutionError('AgentRunnerError', str(exc)) from None
         return json.loads(json.dumps(result))
 
-    with patch('subprocess.Popen', _FakePopen), patch('os.killpg'), \
-         patch.dict('os.environ', {'AGENT_RUNNER_FUNCTION': 'citadel-agent-runner-test'}), \
+    # CIT-866: the runner's tenant is the organisation of the run's execution row.
+    # These tests are about something else and run no execution table, so give
+    # every run an organisation here; a test that checks the tenant patches its own.
+    tenant = patch.object(index, '_resolve_run_tenant_org_id', return_value='org-test') \
+        if hasattr(index, '_resolve_run_tenant_org_id') else patch.dict('os.environ', {})
+    with tenant, patch('subprocess.Popen', _FakePopen), patch('os.killpg'), \
+         patch.dict('os.environ', {'AGENT_RUNNER_FUNCTION': 'citadel-agent-runner-tenant-test'}), \
          patch.object(host, '_worker', return_value=index), \
          patch.object(index, '_invoke_agent_runner', side_effect=_invoke_runner):
         yield run

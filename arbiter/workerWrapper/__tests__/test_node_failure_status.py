@@ -50,6 +50,7 @@ SUPERVISOR_MESSAGE = {
     'agent_use_id': 'use-1',
     'agent_input': {'taskDetails': 'do the thing'},
     'node': 'agent-A',
+    'orgId': 'org-test',  # the Supervisor stamps it; the runner's tenant (CIT-866)
 }
 
 _NODE_ENV = {
@@ -246,7 +247,7 @@ class TestSupervisorSiblingSwallow:
             with patch('boto3.resource', return_value=resource_mock), \
                  patch('boto3.client', return_value=events):
                 with patch.object(index, 'load_config_from_dynamodb',
-                                  return_value={'config': {'filename': 'agent.py', 'tools': [], 'credentialMode': 'none'}}), \
+                                  return_value={'orgId': 'org-test', 'config': {'filename': 'agent.py', 'tools': [], 'credentialMode': 'none'}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
                      patch.object(index, 'build_subprocess_env', return_value={}), \

@@ -156,7 +156,7 @@ class TestRunAgentCredentialIsolation:
             mock_result.stderr = ""
             mock_subprocess.run.return_value = mock_result
 
-            run_agent_in_subprocess({}, creds, credential_mode='scoped')
+            run_agent_in_subprocess({}, creds, credential_mode='scoped', tenant_org_id='org-test')
 
             call_kwargs = mock_subprocess.run.call_args[1]
             child_env = call_kwargs["env"]
@@ -187,7 +187,7 @@ class TestRunAgentCredentialIsolation:
                 mock_result.stderr = ""
                 mock_subprocess.run.return_value = mock_result
 
-                run_agent_in_subprocess({}, None, credential_mode='none')
+                run_agent_in_subprocess({}, None, credential_mode='none', tenant_org_id='org-test')
 
                 call_kwargs = mock_subprocess.run.call_args[1]
                 child_env = call_kwargs["env"]
@@ -202,7 +202,7 @@ class TestRunAgentCredentialIsolation:
         import credential_guard as cg
         with patch_index_subprocess() as mock_subprocess:
             with pytest.raises(cg.CredentialRefusal):
-                run_agent_in_subprocess({}, None, credential_mode='scoped')
+                run_agent_in_subprocess({}, None, credential_mode='scoped', tenant_org_id='org-test')
             mock_subprocess.run.assert_not_called()
 
     def test_subprocess_timeout_is_840_seconds(self):
@@ -214,7 +214,7 @@ class TestRunAgentCredentialIsolation:
             mock_result.stderr = ""
             mock_subprocess.run.return_value = mock_result
 
-            run_agent_in_subprocess({}, None, credential_mode='none')
+            run_agent_in_subprocess({}, None, credential_mode='none', tenant_org_id='org-test')
 
             call_kwargs = mock_subprocess.run.call_args[1]
             assert call_kwargs["timeout"] == 840
@@ -228,7 +228,7 @@ class TestRunAgentCredentialIsolation:
             mock_result.stderr = "segfault"
             mock_subprocess.run.return_value = mock_result
 
-            result = run_agent_in_subprocess({}, None, credential_mode='none')
+            result = run_agent_in_subprocess({}, None, credential_mode='none', tenant_org_id='org-test')
             assert "could not be completed" in result.lower() or "issues" in result.lower()
 
 

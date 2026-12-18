@@ -37,6 +37,11 @@ import {
 // CloudFormation resources as plain JSON.
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
+// CIT-866: tenant isolation is create-only, so the runner is a new function with
+// a new name. The old name, `citadel-agent-runner-<env>`, must not come back.
+const RUNNER_NAME = "citadel-agent-runner-tenant-test";
+const OLD_RUNNER_NAME = "citadel-agent-runner-test";
+
 describe("ArbiterStack — agent runner function", () => {
   let template: Template;
   let runnerLogicalId: string;
@@ -140,13 +145,13 @@ describe("ArbiterStack — agent runner function", () => {
       executionSpecificationsTable,
     });
     template = Template.fromStack(stack);
-    runnerLogicalId = idByName("citadel-agent-runner-test");
+    runnerLogicalId = idByName(RUNNER_NAME);
     workerLogicalId = idByName("citadel-worker-wrapper-test");
   });
 
-  test("the runner has the deterministic functionName citadel-agent-runner-<env>", () => {
+  test("the runner has the deterministic functionName citadel-agent-runner-tenant-<env>", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
-      FunctionName: "citadel-agent-runner-test",
+      FunctionName: RUNNER_NAME,
       Handler: "agent_runner_host.lambda_handler",
       Timeout: 900,
     });
@@ -250,9 +255,75 @@ describe("ArbiterStack — agent runner function", () => {
 
     test("the function keeps its handler name; the host refuses what the runtime loop would pass it", () => {
       template.hasResourceProperties("AWS::Lambda::Function", {
-        FunctionName: "citadel-agent-runner-test",
+        FunctionName: RUNNER_NAME,
         Handler: "agent_runner_host.lambda_handler",
       });
+    });
+  });
+
+  // CIT-866 (decision D37, option D2): one execution environment per
+  // organisation. The mode cannot be switched on an existing function, so the
+  // runner is created again under a new name.
+  describe("tenant isolation (CIT-866)", () => {
+    test("the runner is created with tenant isolation per tenant (synth)", () => {
+      const fn = resources("AWS::Lambda::Function")[runnerLogicalId];
+      expect(fn.Properties.TenancyConfig).toEqual({
+        TenantIsolationMode: "PER_TENANT",
+      });
+    });
+
+    test("no other function of the stack has a tenancy setting", () => {
+      const others = Object.entries(resources("AWS::Lambda::Function")).filter(
+        ([id, r]) => id !== runnerLogicalId && r.Properties.TenancyConfig,
+      );
+      expect(others.map(([id]) => id)).toEqual([]);
+    });
+
+    test("the stack holds exactly one agent runner function and not the old name", () => {
+      const runners = Object.values(resources("AWS::Lambda::Function")).filter(
+        (r) =>
+          String(r.Properties.FunctionName ?? "").startsWith(
+            "citadel-agent-runner",
+          ),
+      );
+      expect(runners.map((r) => r.Properties.FunctionName)).toEqual([
+        RUNNER_NAME,
+      ]);
+      expect(JSON.stringify(template.toJSON())).not.toContain(
+        `"${OLD_RUNNER_NAME}"`,
+      );
+    });
+
+    // What Lambda documents as incompatible with tenant isolation: none of it
+    // may be added to the runner (a deploy would fail or the mode would not hold).
+    test("the runner has no function URL, provisioned concurrency, SnapStart or alias", () => {
+      const fn = resources("AWS::Lambda::Function")[runnerLogicalId];
+      expect(fn.Properties.SnapStart).toBeUndefined();
+      for (const type of [
+        "AWS::Lambda::Url",
+        "AWS::Lambda::Alias",
+        "AWS::Lambda::Version",
+      ]) {
+        const hits = Object.values(resources(type)).filter((r) =>
+          JSON.stringify(
+            r.Properties.FunctionName ?? r.Properties.TargetFunctionArn ?? "",
+          ).includes(runnerLogicalId),
+        );
+        expect(hits).toEqual([]);
+      }
+    });
+
+    // The limit of tenant environments is 2,500 per 1,000 concurrent
+    // executions (documented). At the runner's reservation that is 2.5 per
+    // reserved execution (derived, linear). The reservation is chosen so the
+    // limit leaves headroom over the organisations of an environment, and stays
+    // above the worker's own cap plus the two stragglers CIT-814 keeps free.
+    test("the reservation gives at least 40 tenant environments (derived: 2.5 per reserved execution)", () => {
+      const fn = resources("AWS::Lambda::Function")[runnerLogicalId];
+      const reserved = fn.Properties.ReservedConcurrentExecutions as number;
+      expect(reserved).toBe(20);
+      expect(reserved * 2.5).toBeGreaterThanOrEqual(40);
+      expect(reserved).toBeGreaterThanOrEqual(8 + 2);
     });
   });
 
@@ -310,9 +381,9 @@ describe("ArbiterStack — agent runner function", () => {
   });
 
   // CIT-814 (decision D12, option A): cap, alarm, and no automatic retry.
-  test("the runner reserves 10 concurrent executions", () => {
+  test("the runner reserves 20 concurrent executions (CIT-866 raised it from 10; see the tenant isolation block)", () => {
     const fn = resources("AWS::Lambda::Function")[runnerLogicalId];
-    expect(fn.Properties.ReservedConcurrentExecutions).toBe(10);
+    expect(fn.Properties.ReservedConcurrentExecutions).toBe(20);
   });
 
   test("the worker queue event source runs at most 8 workers at once, the worker is not reserved", () => {
@@ -438,7 +509,7 @@ describe("runner docs (CIT-814)", () => {
 
   test("AGENT_PERMISSIONS.md states the cap and that AgentRunnerUnavailable is not retried", () => {
     const doc = read("AGENT_PERMISSIONS.md");
-    expect(doc).toContain("reserved concurrency of 10");
+    expect(doc).toContain("reserved concurrency of 20");
     expect(doc).toContain("`AgentRunnerUnavailable` is not retried");
   });
 
@@ -476,5 +547,81 @@ describe("runner docs (CIT-814)", () => {
     );
     expect(src).not.toContain("citadel-worker-agent-wrapper-");
     expect(src).toContain("citadel-worker-wrapper-${props.environment}");
+  });
+});
+
+// CIT-866: the docs say what the new boundary is and what the function is called.
+describe("runner tenant isolation docs (CIT-866)", () => {
+  const read = (f: string): string =>
+    fs.readFileSync(path.join(__dirname, "..", "..", "docs", f), "utf8");
+  const section = (doc: string, from: string, to: string): string => {
+    const start = doc.indexOf(from);
+    expect(start).toBeGreaterThan(-1);
+    const end = doc.indexOf(to, start + from.length);
+    expect(end).toBeGreaterThan(start);
+    return doc.slice(start, end);
+  };
+
+  test.each(["RUNBOOKS.md", "AGENT_PERMISSIONS.md", "ARCHITECTURE.md"])(
+    "%s names the runner citadel-agent-runner-tenant-<env> and never the old name",
+    (file) => {
+      const doc = read(file);
+      expect(doc).toContain("citadel-agent-runner-tenant-<env>");
+      expect(doc).not.toContain("citadel-agent-runner-<env>");
+    },
+  );
+
+  test("RISK_REGISTER.md RR-17 names the new runner function", () => {
+    const doc = read("RISK_REGISTER.md");
+    expect(doc).not.toContain("citadel-agent-runner-<env>");
+  });
+
+  test("AGENT_PERMISSIONS.md states the boundary: one environment per organisation, none shared across organisations, shared within one", () => {
+    const doc = read("AGENT_PERMISSIONS.md");
+    expect(doc).toContain("tenant isolation");
+    expect(doc).toMatch(/tenant id is the organisation/i);
+    expect(doc).toMatch(
+      /never reused (across|for another) (organisation|tenant)/i,
+    );
+    expect(doc).toMatch(/agents of one organisation (still )?share/i);
+    expect(doc).toContain("RR-28");
+  });
+
+  test("RISK_REGISTER.md holds RR-28 with a review date, what the probe showed and what stays open", () => {
+    const doc = read("RISK_REGISTER.md");
+    const row = doc.split("\n").find((l) => l.startsWith("| RR-28 |"));
+    expect(row).toBeDefined();
+    expect(row).toMatch(/\| 20\d\d-\d\d-\d\d +\|$/);
+    expect(row).toContain("same organisation");
+    expect(row).toContain("tenant isolation");
+    expect(row).toMatch(/\/proc\/<ppid>\/mem|memory/);
+    expect(row).toMatch(/ambiguous/i);
+    expect(row).toContain("RR-17");
+  });
+
+  test("RUNBOOKS.md says what happens above the tenant environment limit and which alarm sees it", () => {
+    const doc = read("RUNBOOKS.md");
+    const throttles = section(
+      doc,
+      '<a id="citadel-agent-runner-throttles"></a>',
+      '<a id="citadel-offfrontier-escalations"></a>',
+    );
+    expect(throttles).toContain("reserved concurrency of 20");
+    expect(throttles).not.toContain("reserved concurrency of 10");
+    expect(throttles).toContain("TooManyRequestsException");
+    expect(throttles).toMatch(/2,500/);
+    const failures = section(
+      doc,
+      '<a id="citadel-agent-runner-failures"></a>',
+      '<a id="citadel-agent-runner-throttles"></a>',
+    );
+    expect(failures).toContain("TooManyRequestsException");
+    expect(failures).toContain("AgentRunnerFailed");
+  });
+
+  test("RUNBOOKS.md has a read-only after-deploy check for the tenant id in the runner's log", () => {
+    const doc = read("RUNBOOKS.md");
+    expect(doc).toContain("agent_run_tenant");
+    expect(doc).toContain("TenantIsolationMode");
   });
 });

@@ -74,7 +74,7 @@ def _run_capture_env(index, scoped_credentials, credential_mode):
     with patch_subprocess_run(return_value=mock_result) as mock_run:
         index.run_agent_in_subprocess(
             {'taskDetails': 'x'}, scoped_credentials, None,
-            raise_on_error=True, credential_mode=credential_mode,
+            raise_on_error=True, credential_mode=credential_mode, tenant_org_id='org-test',
         )
     return mock_run.call_args.kwargs['env']
 
@@ -99,7 +99,7 @@ class TestScopedModeWithoutCredentialsRefusesBeforeSpawn:
                 with pytest.raises(cg.CredentialRefusal):
                     index.run_agent_in_subprocess(
                         {'taskDetails': 'x'}, None, None,
-                        raise_on_error=True, credential_mode='scoped',
+                        raise_on_error=True, credential_mode='scoped', tenant_org_id='org-test',
                     )
                 mock_run.assert_not_called()
 
@@ -111,7 +111,7 @@ class TestScopedModeWithoutCredentialsRefusesBeforeSpawn:
                 with pytest.raises(cg.CredentialRefusal):
                     index.run_agent_in_subprocess(
                         {'taskDetails': 'x'}, {}, None,
-                        raise_on_error=True, credential_mode='scoped',
+                        raise_on_error=True, credential_mode='scoped', tenant_org_id='org-test',
                     )
                 mock_run.assert_not_called()
 
@@ -145,7 +145,7 @@ class TestAmbientInheritBranchRemoved:
                 with pytest.raises(cg.CredentialRefusal):
                     index.run_agent_in_subprocess(
                         {'taskDetails': 'x'}, None, None,
-                        raise_on_error=True, credential_mode='scoped',
+                        raise_on_error=True, credential_mode='scoped', tenant_org_id='org-test',
                     )
 
 
