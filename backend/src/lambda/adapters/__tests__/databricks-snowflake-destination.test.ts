@@ -98,6 +98,28 @@ describe("Databricks: destination validation", () => {
     expect(mockDbxConnect).not.toHaveBeenCalled();
   });
 
+  // CIT-862: a public IP literal passes the address check, so only the bare
+  // name rule of validateNamedDestination refuses it, before the driver is
+  // built. The driver's own egress guard would stop a connect later, so the
+  // refusal reason is what tells the two layers apart.
+  it.each([[PUBLIC_IP], ["2606:4700:4700::1111"], ["[2606:4700:4700::1111]"]])(
+    "refuses the public IP literal %p as not a DNS name, before the driver is built",
+    async (host) => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      await expect(
+        dbx().testConnection(dbxConfig(host), creds),
+      ).rejects.toThrow("Could not reach the endpoint");
+      expect(mockDbxConnect).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(
+        JSON.stringify({
+          event: "datastore-destination-refused",
+          kind: "databricks",
+          reason: "an SDK endpoint must be a DNS name",
+        }),
+      );
+    },
+  );
+
   it("refuses a host that is not a string", async () => {
     for (const host of [12345, {}, ["a.example.com"], true]) {
       await expect(

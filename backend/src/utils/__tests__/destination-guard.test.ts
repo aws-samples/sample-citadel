@@ -11,6 +11,7 @@ import {
   parseEgressAllowlist,
   validateDestination,
   validateMongoUri,
+  validateNamedDestination,
   probeTcp,
   type EgressAllowlist,
 } from "../destination-guard";
@@ -205,6 +206,26 @@ describe("validateDestination: IPv6 literals", () => {
     const dest = await admitted("[2606:4700:4700::1111]");
     expect(dest.address).toBe("2606:4700:4700::1111");
   });
+
+  it("admits a public IPv6 address that ends in a dotted IPv4 tail", async () => {
+    const dest = await admitted("2606:4700:4700::1.2.3.4");
+    expect(dest.address).toBe("2606:4700:4700::1.2.3.4");
+  });
+
+  // CIT-862: a dotted tail is a valid piece only as the last piece of the
+  // address. If the parser took a dotted piece in the middle, each of these
+  // would read as a public address (2606:4700::/32 is in 2000::/3) and be
+  // admitted instead of refused.
+  it.each([
+    ["a dotted piece in the middle, eight words", "2606:4700:1.2.3.4:2:3:4:5"],
+    ["a dotted piece in the middle, after one group", "2606:1.2.3.4:2:3:4:5:6"],
+    ["a dotted piece before a ::", "2606:4700:1.2.3.4::1"],
+    ["a dotted piece after the :: but not last", "2606:4700::1.2.3.4:5"],
+    ["two dotted pieces", "2606:4700:1.2.3.4:5.6.7.8"],
+  ])("refuses %s", async (_label, host) => {
+    await refused(host);
+    await refused(`[${host}]`);
+  });
 });
 
 describe("validateDestination: host normalisation", () => {
@@ -289,6 +310,29 @@ describe("validateDestination: host normalisation", () => {
     const lookup = jest.fn(async () => [PUBLIC_IP]);
     await validateDestination("bücher.example", 5432, { lookup });
     expect(lookup).toHaveBeenCalledWith("xn--bcher-kva.example");
+  });
+});
+
+// CIT-862: an SDK that connects by name (Databricks, Snowflake) takes a bare DNS
+// name only. A public IP literal passes validateDestination, so the name check
+// in validateNamedDestination is the only thing that refuses it.
+describe("validateNamedDestination: a bare DNS name only", () => {
+  it.each([
+    ["a public IPv4 literal", PUBLIC_IP],
+    ["a public IPv6 literal", "2606:4700:4700::1111"],
+    ["a bracketed public IPv6 literal", "[2606:4700:4700::1111]"],
+  ])("refuses %s that validateDestination admits", async (_label, host) => {
+    expect((await admitted(host)).address).toBeDefined();
+    await expect(
+      validateNamedDestination(host, 443, { lookup: publicLookup }),
+    ).rejects.toBeInstanceOf(DestinationRefusedError);
+  });
+
+  it("admits a public name and returns the name as the host", async () => {
+    const dest = await validateNamedDestination("ws.example.com", 443, {
+      lookup: publicLookup,
+    });
+    expect(dest.host).toBe("ws.example.com");
   });
 });
 
