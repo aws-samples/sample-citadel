@@ -39,6 +39,10 @@ import { externalIdLegacyCutoffEnv } from "./external-id-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
 import { crossAccountHopsParameterPath } from "../src/utils/cross-account-hops";
 import { docparseBrokerRoleParamName } from "../src/capabilities/docparse/constants";
+import {
+  AGENT_PREFLIGHT_KEY_ATTRIBUTE,
+  AGENT_PREFLIGHT_READ_ATTRIBUTES,
+} from "../src/lambda/utils/workflow-agent-preflight-fields";
 import { grantLiveRoleRead, wireLiveMembershipReads } from "./live-membership";
 import { createOnlySsmSeed } from "./create-only-ssm-seed";
 import {
@@ -2787,6 +2791,59 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
+    // CIT-863 (decision D34, option A): the workflow start pre-flight
+    // (lambda/utils/workflow-agent-preflight.ts) reads each node's agent row
+    // and the governance mode before a run is recorded, so a run whose agent
+    // cannot run is refused with the agent named. Grants, all read-only:
+    //   - dynamodb:BatchGetItem on the agents table, limited by
+    //     `dynamodb:Attributes` to the attributes the pre-flight projects
+    //     plus the key it names; `Null: false` makes a ProjectionExpression
+    //     mandatory (ForAllValues is true for a request that names none);
+    //   - dynamodb:GetItem on the organisation table, for the per-organisation
+    //     enforcement override (utils/governance-flag.ts reads the row and the
+    //     `NAME#` reservation without a projection, so no attribute limit);
+    //   - ssm:GetParameter on the two governance parameters.
+    const grantWorkflowAgentPreflight = (fn: lambda.Function): void => {
+      fn.addEnvironment("AGENT_CONFIG_TABLE", this.agentConfigTable.tableName);
+      fn.addEnvironment("ORGANIZATIONS_TABLE", organisationTable.tableName);
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["dynamodb:BatchGetItem"],
+          resources: [this.agentConfigTable.tableArn],
+          conditions: {
+            "ForAllValues:StringEquals": {
+              "dynamodb:Attributes": [
+                AGENT_PREFLIGHT_KEY_ATTRIBUTE,
+                ...AGENT_PREFLIGHT_READ_ATTRIBUTES,
+              ],
+            },
+            Null: { "dynamodb:Attributes": "false" },
+            StringEqualsIfExists: {
+              "dynamodb:Select": "SPECIFIC_ATTRIBUTES",
+            },
+          },
+        }),
+      );
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["dynamodb:GetItem"],
+          resources: [organisationTable.tableArn],
+        }),
+      );
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["ssm:GetParameter"],
+          resources: [
+            `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/enforce/${props.environment}`,
+            `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/effective_at/${props.environment}`,
+          ],
+        }),
+      );
+    };
+
     // Execution Resolver Lambda
     const executionResolverFunction = new lambda.Function(
       this,
@@ -2827,6 +2884,8 @@ export class BackendStack extends cdk.Stack {
     this.executionsTable.grantReadWriteData(executionResolverFunction);
     this.workflowsTable.grantReadData(executionResolverFunction);
     this.agentEventBus.grantPutEventsTo(executionResolverFunction);
+    // CIT-863: the start pre-flight's agent and governance-mode reads.
+    grantWorkflowAgentPreflight(executionResolverFunction);
     // CIT-032: read the arbiter's orchestration table to list and decide
     // supervisor orchestrations parked on an ESCALATE decision. GetItem (one
     // row, by id) and Scan (the parked ones) on that one table ARN: no Query,
@@ -3279,6 +3338,9 @@ export class BackendStack extends cdk.Stack {
           EXECUTIONS_TABLE: this.executionsTable.tableName,
           EVENT_BUS_NAME: this.agentEventBus.eventBusName,
           IDEMPOTENCY_TABLE: this.idempotencyTable.tableName,
+          // The governance-mode reader's default environment key
+          // (utils/governance-flag.ts), used by the start pre-flight.
+          ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "AppInvokeHandlerLogs", {
@@ -3298,6 +3360,8 @@ export class BackendStack extends cdk.Stack {
     this.executionsTable.grantWriteData(appInvokeHandlerFunction);
     this.idempotencyTable.grantReadWriteData(appInvokeHandlerFunction);
     this.agentEventBus.grantPutEventsTo(appInvokeHandlerFunction);
+    // CIT-863: the start pre-flight's agent and governance-mode reads.
+    grantWorkflowAgentPreflight(appInvokeHandlerFunction);
 
     const appInvokeRule = new events.Rule(this, "AppInvokeRule", {
       eventBus: this.agentEventBus,
