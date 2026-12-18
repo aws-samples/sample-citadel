@@ -201,6 +201,15 @@ export async function updateAppMetaFields(
 }
 
 /**
+ * Condition of the status writes that must never touch a PUBLISHED row:
+ * PUBLISHED lives only on the metadata row, and neither an edit nor a
+ * reconciler run unpublishes an app. The row must exist (the write never
+ * creates one).
+ */
+const NOT_PUBLISHED_CONDITION =
+  "attribute_exists(appId) AND (attribute_not_exists(#status) OR #status <> :published)";
+
+/**
  * Mirrors a registry demotion (APPROVED or REJECTED settled on DRAFT by a
  * content edit) to the metadata row. Conditional: the row must exist and must
  * not be PUBLISHED, because PUBLISHED lives only on this row and an edit does
@@ -223,8 +232,7 @@ export async function demoteAppMetaStatus(
         TableName: tableName,
         Key: { appId },
         UpdateExpression: "SET #status = :draft, updatedAt = :now",
-        ConditionExpression:
-          "attribute_exists(appId) AND (attribute_not_exists(#status) OR #status <> :published)",
+        ConditionExpression: NOT_PUBLISHED_CONDITION,
         ExpressionAttributeNames: { "#status": "status" },
         ExpressionAttributeValues: {
           ":draft": "DRAFT",
@@ -246,6 +254,60 @@ export async function demoteAppMetaStatus(
       err: String(err),
     });
     return false;
+  }
+}
+
+/** Outcome of {@link setAppMetaStatusUnlessPublished}. */
+export type MetaStatusWrite = "written" | "refused" | "failed";
+
+/**
+ * Writes `status` to the metadata row unless the row is absent or PUBLISHED
+ * (CIT-865). The apps-meta reconciler uses it to bring a row that lags the
+ * registry back in step: a row that went PUBLISHED between the reconciler's
+ * read and this write is left alone. `refused` is the normal outcome for a
+ * PUBLISHED or absent row (no warning); `failed` is any other error. Like the
+ * other helpers here it never throws.
+ */
+export async function setAppMetaStatusUnlessPublished(
+  tableName: string,
+  appId: string,
+  status: string,
+  updatedAt: string,
+): Promise<MetaStatusWrite> {
+  if (!tableName || !appId || !status) {
+    console.warn(
+      "setAppMetaStatusUnlessPublished: missing tableName, appId or status, skipping",
+    );
+    return "failed";
+  }
+  try {
+    await docClient().send(
+      new UpdateCommand({
+        TableName: tableName,
+        Key: { appId },
+        UpdateExpression: "SET #status = :status, updatedAt = :now",
+        ConditionExpression: NOT_PUBLISHED_CONDITION,
+        ExpressionAttributeNames: { "#status": "status" },
+        ExpressionAttributeValues: {
+          ":status": status,
+          ":published": "PUBLISHED",
+          ":now": updatedAt,
+        },
+      }),
+    );
+    return "written";
+  } catch (err) {
+    if (
+      (err as { name?: string })?.name === "ConditionalCheckFailedException"
+    ) {
+      return "refused";
+    }
+    console.warn("setAppMetaStatusUnlessPublished: failed", {
+      tableName,
+      appId,
+      err: String(err),
+    });
+    return "failed";
   }
 }
 

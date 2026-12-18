@@ -273,6 +273,18 @@ touched, and each repair counts in `fixed`. Dry run prints the planned repair
 truth, so a `#META` row that is ahead of its record (for example version 19
 against 1) is moved back to the record's value.
 
+The status of a row follows the Registry record, except `PUBLISHED`, which the
+Registry does not hold and which lives on the `#META` row alone. The projection
+takes `PUBLISHED` from the manifest and every other status from the record's
+own status (a decision never writes the manifest, so its status goes stale). A
+row that is `PUBLISHED` is never status drift, and the status of a repaired row
+is written with a condition that refuses a `PUBLISHED` or absent row, so an app
+published between the read and the write is left alone (the run logs the
+refusal and counts neither a fix nor an error). A row whose status lags its
+record, for example `APPROVED` after a binding edit returned the record to
+`DRAFT`, is therefore corrected on the next run. A refused record is still left
+alone.
+
 `orphan` stays log-only by design: it could mean the deletion path's `#META`
 cleanup failed but the user wants a tombstone rather than a silent
 disappearance. Operators inspect logs and clean up manually.

@@ -1012,18 +1012,30 @@ async function commitManifestMutation<C = undefined>(opts: {
     return { record: updated, context: planned.context };
   });
 
-  // CIT-864: the registry settles an APPROVED or REJECTED record on DRAFT
-  // after a content edit; mirror that to the AppsTable row so listApps does
-  // not keep showing the old status. Outside the lock, best effort (the
-  // helper never throws), and never over a PUBLISHED row. getApp reads the
-  // registry status, so a missed mirror only leaves the list stale.
+  await mirrorRegistryDemotion(appId, statusBefore, result.record.status);
+  return result;
+}
+
+/**
+ * CIT-864, CIT-865: the registry settles an APPROVED or REJECTED record on
+ * DRAFT after a content edit; mirror that to the AppsTable row so listApps
+ * does not keep showing the old status. Called outside the manifest lock by
+ * every path that rewrites the manifest (commitManifestMutation and the
+ * workflow bind and unbind). Best effort (the helper never throws), and never
+ * over a PUBLISHED row. getApp reads the registry status, so a missed mirror
+ * only leaves the list stale.
+ */
+async function mirrorRegistryDemotion(
+  appId: string,
+  statusBefore: string | undefined,
+  statusAfter: string | undefined,
+): Promise<void> {
   if (
     (statusBefore === "APPROVED" || statusBefore === "REJECTED") &&
-    result.record.status === "DRAFT"
+    statusAfter === "DRAFT"
   ) {
     await demoteAppMetaStatus(APPS_TABLE, appId, new Date().toISOString());
   }
-  return result;
 }
 
 /**
@@ -3212,6 +3224,9 @@ async function bindWorkflowToApp(
 
   // Re-fetch the record to return the up-to-date projection.
   const updated = await getRegistryService().getResource("agent", appId);
+  // `record` was read under the lock before the write: its status is the
+  // status before the bind (CIT-865).
+  await mirrorRegistryDemotion(appId, record.status, updated?.status);
   return await projectAgentAppNormalized(updated ?? record);
 }
 
@@ -3350,6 +3365,8 @@ async function unbindWorkflowFromApp(
 
   // Re-fetch the record to return the up-to-date projection.
   const updated = await getRegistryService().getResource("agent", appId);
+  // See bindWorkflowToApp: `record` holds the status before the unbind.
+  await mirrorRegistryDemotion(appId, record.status, updated?.status);
   return await projectAgentAppNormalized(updated ?? record);
 }
 

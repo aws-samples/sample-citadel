@@ -43,10 +43,16 @@ const mockUpsertAppMeta = jest.fn();
 
 // updateAppMetaFields is the write path for 'stale' rows in apply mode.
 const mockUpdateAppMetaFields = jest.fn();
+
+// setAppMetaStatusUnlessPublished is the write path for a row's status
+// (CIT-865): conditional, so a PUBLISHED row is never overwritten.
+const mockSetStatus = jest.fn();
 jest.mock("../../src/utils/apps-table-meta", () => ({
   ...jest.requireActual("../../src/utils/apps-table-meta"),
   upsertAppMeta: (...args: unknown[]) => mockUpsertAppMeta(...args),
   updateAppMetaFields: (...args: unknown[]) => mockUpdateAppMetaFields(...args),
+  setAppMetaStatusUnlessPublished: (...args: unknown[]) =>
+    mockSetStatus(...args),
 }));
 
 const ddbMock = mockClient(DynamoDBClient);
@@ -1123,6 +1129,8 @@ describe("runReconciliation (stale rows)", () => {
     mockUpsertAppMeta.mockResolvedValue(true);
     mockUpdateAppMetaFields.mockReset();
     mockUpdateAppMetaFields.mockResolvedValue(true);
+    mockSetStatus.mockReset();
+    mockSetStatus.mockResolvedValue("written");
     process.env = { ...ORIGINAL_ENV };
     process.env.REGISTRY_ID = "reg-test";
     process.env.APPS_TABLE = "citadel-apps-test";
@@ -1174,11 +1182,15 @@ describe("runReconciliation (stale rows)", () => {
 
     const summary = await runReconciliation({ apply: true });
 
-    expect(mockUpdateAppMetaFields).toHaveBeenCalledWith(
+    // The status goes through the conditional write (never over a PUBLISHED
+    // row); the row had no other lagging field.
+    expect(mockSetStatus).toHaveBeenCalledWith(
       "citadel-apps-test",
       "app-1",
-      { status: "PUBLISHED" },
+      "PUBLISHED",
+      expect.any(String),
     );
+    expect(mockUpdateAppMetaFields).not.toHaveBeenCalled();
     expect(summary.fixed).toBe(1);
   });
 
@@ -1190,10 +1202,13 @@ describe("runReconciliation (stale rows)", () => {
 
     await runReconciliation({ apply: true });
 
-    expect(mockUpdateAppMetaFields.mock.calls[0][2]).toEqual({
-      version: 1,
-      status: "DRAFT",
-    });
+    expect(mockUpdateAppMetaFields.mock.calls[0][2]).toEqual({ version: 1 });
+    expect(mockSetStatus).toHaveBeenCalledWith(
+      "citadel-apps-test",
+      "app-1",
+      "DRAFT",
+      expect.any(String),
+    );
   });
 
   it("dry run reports the stale row but performs no write", async () => {
@@ -1293,5 +1308,277 @@ describe("runReconciliation (stale rows)", () => {
 
     expect(summary.stale).toBe(0);
     expect(mockUpdateAppMetaFields).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CIT-865: the registry's status wins for every row that is not PUBLISHED.
+// ---------------------------------------------------------------------------
+
+describe("projectRegistryRecordToMeta (status source, CIT-865)", () => {
+  const withStatuses = (
+    manifestStatus: string | undefined,
+    record: string,
+  ) => ({
+    recordId: "app-1",
+    name: "App",
+    description: "",
+    status: record,
+    customDescriptorContent: JSON.stringify({
+      citadelKind: "app",
+      orgId: "o",
+      createdBy: "u",
+      manifest: { orgId: "o", createdBy: "u", status: manifestStatus },
+    }),
+  });
+
+  it("takes the registry status over a stale manifest status", () => {
+    // A decision never writes the manifest: after approval it still says
+    // PENDING_APPROVAL.
+    expect(
+      projectRegistryRecordToMeta(withStatuses("PENDING_APPROVAL", "APPROVED"))
+        .status,
+    ).toBe("APPROVED");
+  });
+
+  it("takes DRAFT from the registry when the manifest still says APPROVED", () => {
+    expect(
+      projectRegistryRecordToMeta(withStatuses("APPROVED", "DRAFT")).status,
+    ).toBe("DRAFT");
+  });
+
+  it("keeps PUBLISHED from the manifest: the registry has no such status", () => {
+    expect(
+      projectRegistryRecordToMeta(withStatuses("PUBLISHED", "APPROVED")).status,
+    ).toBe("PUBLISHED");
+  });
+});
+
+describe("a PUBLISHED row is never status drift (CIT-865)", () => {
+  it("classifies a PUBLISHED row as in-sync although the registry says DRAFT", () => {
+    expect(
+      classifyDrift(
+        makeProjection({ status: "DRAFT" }),
+        makeMetaRow({ status: "PUBLISHED" }),
+      ),
+    ).toBe("in-sync");
+  });
+
+  it("returns no status update for a PUBLISHED row", () => {
+    expect(
+      staleFieldUpdates(
+        makeProjection({ status: "APPROVED" }),
+        makeMetaRow({ status: "PUBLISHED" }),
+      ),
+    ).toEqual({});
+  });
+
+  it("still reports another field of a PUBLISHED row, without the status", () => {
+    const projection = makeProjection({ status: "DRAFT", name: "New" });
+    const row = makeMetaRow({ status: "PUBLISHED", name: "Old" });
+    expect(classifyDrift(projection, row)).toBe("stale");
+    expect(firstDifferingField(projection, row)).toBe("name");
+    expect(staleFieldUpdates(projection, row)).toEqual({ name: "New" });
+  });
+
+  it("still reports a non-PUBLISHED row whose status differs", () => {
+    expect(
+      classifyDrift(
+        makeProjection({ status: "DRAFT" }),
+        makeMetaRow({ status: "APPROVED" }),
+      ),
+    ).toBe("stale");
+  });
+});
+
+describe("runReconciliation (rows that lag the registry's status, CIT-865)", () => {
+  const ORIGINAL_ENV = { ...process.env };
+  let logSpy: jest.SpyInstance;
+
+  const appWith = (
+    recordStatus: string,
+    manifestStatus?: string,
+    appId = "app-1",
+  ) =>
+    makeAppRecord(
+      appId,
+      {
+        citadelKind: "app",
+        orgId: "org-A",
+        createdBy: "user-a",
+        manifest: {
+          orgId: "org-A",
+          createdBy: "user-a",
+          ...(manifestStatus !== undefined && { status: manifestStatus }),
+        },
+      },
+      { status: recordStatus },
+    );
+
+  const rowWith = (status: string, appId = "app-1") => ({
+    appId,
+    orgId: "org-A",
+    name: `Name ${appId}`,
+    status,
+    workflowIds: [],
+    version: 1,
+  });
+
+  beforeEach(() => {
+    ddbMock.reset();
+    docClientMock.reset();
+    mockListResources.mockReset();
+    mockUpsertAppMeta.mockReset();
+    mockUpsertAppMeta.mockResolvedValue(true);
+    mockUpdateAppMetaFields.mockReset();
+    mockUpdateAppMetaFields.mockResolvedValue(true);
+    mockSetStatus.mockReset();
+    mockSetStatus.mockResolvedValue("written");
+    process.env = { ...ORIGINAL_ENV };
+    process.env.REGISTRY_ID = "reg-test";
+    process.env.APPS_TABLE = "citadel-apps-test";
+    process.env.AWS_REGION = "us-west-2";
+    docClientMock.on(ScanCommand).resolves({ Items: [] });
+    logSpy = jest.spyOn(console, "log").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+  });
+
+  afterAll(() => {
+    process.env = ORIGINAL_ENV;
+  });
+
+  it("apply sets an APPROVED row to the registry's DRAFT (the owner's app)", async () => {
+    mockListResources.mockResolvedValue([appWith("DRAFT")]);
+    docClientMock.on(GetCommand).resolves({ Item: rowWith("APPROVED") });
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(mockSetStatus).toHaveBeenCalledTimes(1);
+    expect(mockSetStatus).toHaveBeenCalledWith(
+      "citadel-apps-test",
+      "app-1",
+      "DRAFT",
+      expect.any(String),
+    );
+    expect(mockUpdateAppMetaFields).not.toHaveBeenCalled();
+    expect(summary.stale).toBe(1);
+    expect(summary.fixed).toBe(1);
+    expect(summary.errors).toBe(0);
+  });
+
+  it("heals a row whose manifest also holds the stale APPROVED (registry wins)", async () => {
+    mockListResources.mockResolvedValue([appWith("DRAFT", "APPROVED")]);
+    docClientMock.on(GetCommand).resolves({ Item: rowWith("APPROVED") });
+
+    await runReconciliation({ apply: true });
+
+    expect(mockSetStatus.mock.calls[0].slice(0, 3)).toEqual([
+      "citadel-apps-test",
+      "app-1",
+      "DRAFT",
+    ]);
+  });
+
+  it("does not write the manifest's stale status over a row that equals the registry's", async () => {
+    // Approved by a decision: registry APPROVED, row APPROVED, manifest still
+    // PENDING_APPROVAL. The old projection took the manifest first and would
+    // have rewritten the row to PENDING_APPROVAL on every run.
+    mockListResources.mockResolvedValue([
+      appWith("APPROVED", "PENDING_APPROVAL"),
+    ]);
+    docClientMock.on(GetCommand).resolves({ Item: rowWith("APPROVED") });
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(mockSetStatus).not.toHaveBeenCalled();
+    expect(mockUpdateAppMetaFields).not.toHaveBeenCalled();
+    expect(summary.inSync).toBe(1);
+  });
+
+  it("never writes a status over a PUBLISHED row", async () => {
+    mockListResources.mockResolvedValue([appWith("DRAFT")]);
+    docClientMock.on(GetCommand).resolves({ Item: rowWith("PUBLISHED") });
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(mockSetStatus).not.toHaveBeenCalled();
+    expect(mockUpdateAppMetaFields).not.toHaveBeenCalled();
+    expect(summary.stale).toBe(0);
+    expect(summary.inSync).toBe(1);
+  });
+
+  it("splits a stale row: other fields by field update, the status by the conditional write", async () => {
+    mockListResources.mockResolvedValue([
+      appWith("REJECTED", undefined, "app-1"),
+    ]);
+    docClientMock.on(GetCommand).resolves({
+      Item: { ...rowWith("APPROVED"), name: "Old name" },
+    });
+
+    await runReconciliation({ apply: true });
+
+    expect(mockUpdateAppMetaFields).toHaveBeenCalledWith(
+      "citadel-apps-test",
+      "app-1",
+      { name: "Name app-1" },
+    );
+    expect(mockSetStatus.mock.calls[0].slice(0, 3)).toEqual([
+      "citadel-apps-test",
+      "app-1",
+      "REJECTED",
+    ]);
+  });
+
+  it("a status write that the condition refuses (row published meanwhile) is neither fixed nor an error", async () => {
+    mockListResources.mockResolvedValue([appWith("DRAFT")]);
+    docClientMock.on(GetCommand).resolves({ Item: rowWith("APPROVED") });
+    mockSetStatus.mockResolvedValue("refused");
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(summary.stale).toBe(1);
+    expect(summary.fixed).toBe(0);
+    expect(summary.errors).toBe(0);
+  });
+
+  it("counts a failed status write as an error, not as fixed", async () => {
+    mockListResources.mockResolvedValue([appWith("DRAFT")]);
+    docClientMock.on(GetCommand).resolves({ Item: rowWith("APPROVED") });
+    mockSetStatus.mockResolvedValue("failed");
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(summary.fixed).toBe(0);
+    expect(summary.errors).toBe(1);
+  });
+
+  it("dry run reports the lagging status and writes nothing", async () => {
+    mockListResources.mockResolvedValue([appWith("DRAFT")]);
+    docClientMock.on(GetCommand).resolves({ Item: rowWith("APPROVED") });
+
+    const summary = await runReconciliation({ apply: false });
+
+    expect(mockSetStatus).not.toHaveBeenCalled();
+    expect(mockUpdateAppMetaFields).not.toHaveBeenCalled();
+    expect(summary.stale).toBe(1);
+    const lines = logSpy.mock.calls.map((c: unknown[]) => String(c[0]));
+    expect(
+      lines.some((l) =>
+        /planned stale repair appId=app-1\b.*fields=status/.test(l),
+      ),
+    ).toBe(true);
+  });
+
+  it("a second apply pass over the healed row is a no-op", async () => {
+    mockListResources.mockResolvedValue([appWith("DRAFT")]);
+    docClientMock.on(GetCommand).resolves({ Item: rowWith("DRAFT") });
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(summary.stale).toBe(0);
+    expect(mockSetStatus).not.toHaveBeenCalled();
   });
 });

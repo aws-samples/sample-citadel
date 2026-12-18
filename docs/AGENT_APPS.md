@@ -437,12 +437,12 @@ guidance:
    AppsTable metadata row alone, comes from the row. The app page therefore
    shows `DRAFT` and **Submit for review** again, and no **Publish** button.
    The mutations that go through `commitManifestMutation` (component,
-   binding, access, config and auth edits) also write `DRAFT` to the row,
-   unless it is `PUBLISHED`, so the app list agrees; workflow bind and
-   unbind do not yet, so the list can keep the old status after one until
-   the next status change. A refused publish says to submit the app for
-   review and have an administrator approve it, and the console reloads the
-   app instead of offering a retry.
+   binding, access, config and auth edits) and the workflow bind and unbind
+   also write `DRAFT` to the row, unless it is `PUBLISHED`, so the app list
+   agrees. The scheduled `reconcile-apps-meta` run corrects a row that went
+   stale before this (see `docs/ORG_SCOPING.md`). A refused publish says to
+   submit the app for review and have an administrator approve it, and the
+   console reloads the app instead of offering a retry.
 4. **Publish**, then **Confirm Publish** — this returns the endpoint URL and
    the API key, which is shown only once.
 5. After publishing, the **API Dashboard** appears in the app.
