@@ -428,7 +428,9 @@ describe("runner docs (CIT-814)", () => {
     const doc = read("RUNBOOKS.md");
     const start = doc.indexOf('<a id="citadel-agent-runner-failures"></a>');
     expect(start).toBeGreaterThan(-1);
-    const section = doc.slice(start, start + 4000);
+    const end = doc.indexOf('<a id="citadel-agent-runner-throttles"></a>');
+    expect(end).toBeGreaterThan(start);
+    const section = doc.slice(start, end);
     expect(section).toContain("AgentRunnerUnavailable");
     expect(section).toContain("retryableErrors");
     expect(section).toMatch(/twice|double/);
