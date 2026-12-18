@@ -48,6 +48,17 @@ export function setUpdateResourceDelayMs(ms: number): void {
   updateResourceDelayMs = ms;
 }
 
+/**
+ * Opt-in: a content edit (`updateResource`) settles an APPROVED or REJECTED
+ * record on DRAFT, as the real registry does once the write leaves UPDATING
+ * (docs/AGENT_RECORDS.md, transition matrix). Off by default so existing
+ * suites keep the status they seeded. Reset by `resetMockRegistry`.
+ */
+let updateResourceSettlesToDraft = false;
+export function setUpdateResourceSettlesToDraft(on: boolean): void {
+  updateResourceSettlesToDraft = on;
+}
+
 /** Current stored descriptor of a record (test assertions). */
 export function readMockDescriptor(
   type: ResourceType,
@@ -73,6 +84,7 @@ export function resetMockRegistry(): void {
   records.clear();
   beforeUpdateResourceHook = null;
   updateResourceDelayMs = 0;
+  updateResourceSettlesToDraft = false;
   listResourceSummariesCallCount = 0;
   getResourceCallCounts.clear();
   updateResourceCallCount = 0;
@@ -292,6 +304,11 @@ export function getMockRegistryService() {
         ...(input.customMetadata !== undefined && {
           customDescriptorContent: input.customMetadata,
         }),
+        ...(updateResourceSettlesToDraft &&
+          (existing.status === "APPROVED" ||
+            existing.status === "REJECTED") && {
+            status: "DRAFT",
+          }),
         recordId: id,
         updatedAt: new Date(),
       };

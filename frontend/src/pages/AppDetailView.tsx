@@ -261,6 +261,13 @@ const EXECUTION_STATUS_COLORS: Record<string, { bg: string; text: string }> = {
 
 // ---- Helpers ----
 
+/**
+ * Leading phrase of the publish handler's approval refusal
+ * (backend/src/lambda/app-publish-handler.ts, CIT-481). handlePublish matches
+ * on it to reload the app instead of offering a Retry (CIT-864).
+ */
+const PUBLISH_NOT_APPROVED_MARKER = 'is not approved for publish';
+
 function getStatusTransition(status: string): StatusTransition | null {
   switch (status) {
     case 'DRAFT':
@@ -1180,6 +1187,17 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
       await loadApp();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Publishing failed';
+      if (message.includes(PUBLISH_NOT_APPROVED_MARKER)) {
+        // The page showed a status the registry no longer holds (an edit
+        // settles an approved app on DRAFT). Retrying repeats the refusal, so
+        // close the dialog, say what to do, and reload: the page then shows
+        // the real status and its "Submit for review" action (CIT-864).
+        setPublishDialogOpen(false);
+        setPublishError(null);
+        toast.error('This app is not approved for publishing', { description: message });
+        await loadApp();
+        return;
+      }
       setPublishError(message);
     } finally {
       setPublishLoading(false);

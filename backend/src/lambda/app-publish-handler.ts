@@ -633,8 +633,11 @@ export async function publishApp(
       status: appRecordStatus,
       correlationId,
     });
+    // The guidance names the way out; the console reloads the app on this
+    // refusal (frontend AppDetailView), so keep the leading phrase stable.
     throw new Error(
-      `App ${appId} is not approved for publish (status: ${appRecordStatus})`,
+      `App ${appId} is not approved for publish (status: ${appRecordStatus}). ` +
+        "Submit it for review from the app page and have an administrator approve it, then publish.",
     );
   }
 

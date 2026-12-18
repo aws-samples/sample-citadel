@@ -16,6 +16,7 @@ import { mockClient } from "aws-sdk-client-mock";
 import {
   upsertAppMeta,
   updateAppMetaFields,
+  demoteAppMetaStatus,
   deleteAppMeta,
   APP_META_SORT_VALUE,
   AppMetaRow,
@@ -282,6 +283,78 @@ describe("apps-table-meta helpers", () => {
 
       expect(ok).toBe(false);
       expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
+    });
+  });
+
+  // ── demoteAppMetaStatus (CIT-864) ───────────────────────────────────
+
+  describe("demoteAppMetaStatus", () => {
+    it("writes DRAFT only to an existing row that is not PUBLISHED", async () => {
+      ddbMock.on(UpdateCommand).resolves({});
+
+      const ok = await demoteAppMetaStatus(
+        TABLE,
+        "app-1",
+        "2026-12-17T00:00:00Z",
+      );
+
+      expect(ok).toBe(true);
+      const input = ddbMock.commandCalls(UpdateCommand)[0].args[0].input;
+      expect(input.Key).toEqual({ appId: "app-1" });
+      expect(input.UpdateExpression).toBe(
+        "SET #status = :draft, updatedAt = :now",
+      );
+      expect(input.ConditionExpression).toBe(
+        "attribute_exists(appId) AND (attribute_not_exists(#status) OR #status <> :published)",
+      );
+      expect(input.ExpressionAttributeValues).toEqual({
+        ":draft": "DRAFT",
+        ":published": "PUBLISHED",
+        ":now": "2026-12-17T00:00:00Z",
+      });
+    });
+
+    it("returns false without a warning when the condition refuses (PUBLISHED or absent row)", async () => {
+      const refused = Object.assign(new Error("conditional"), {
+        name: "ConditionalCheckFailedException",
+      });
+      ddbMock.on(UpdateCommand).rejects(refused);
+
+      const ok = await demoteAppMetaStatus(
+        TABLE,
+        "app-1",
+        "2026-12-17T00:00:00Z",
+      );
+
+      expect(ok).toBe(false);
+      expect(console.warn).not.toHaveBeenCalled();
+    });
+
+    it("returns false and warns on any other failure, never throws", async () => {
+      ddbMock.on(UpdateCommand).rejects(new Error("throttled"));
+
+      const ok = await demoteAppMetaStatus(
+        TABLE,
+        "app-1",
+        "2026-12-17T00:00:00Z",
+      );
+
+      expect(ok).toBe(false);
+      expect(console.warn).toHaveBeenCalled();
+    });
+
+    it.each([
+      ["tableName", "", "app-1"],
+      ["appId", TABLE, ""],
+    ])("makes no SDK call when %s is missing", async (_n, table, appId) => {
+      const ok = await demoteAppMetaStatus(
+        table,
+        appId,
+        "2026-12-17T00:00:00Z",
+      );
+
+      expect(ok).toBe(false);
+      expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
     });
   });
 

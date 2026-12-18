@@ -201,6 +201,55 @@ export async function updateAppMetaFields(
 }
 
 /**
+ * Mirrors a registry demotion (APPROVED or REJECTED settled on DRAFT by a
+ * content edit) to the metadata row. Conditional: the row must exist and must
+ * not be PUBLISHED, because PUBLISHED lives only on this row and an edit does
+ * not unpublish an app. A refused condition is the normal outcome for a
+ * PUBLISHED or absent row and returns false without a warning. Like the other
+ * helpers here it never throws.
+ */
+export async function demoteAppMetaStatus(
+  tableName: string,
+  appId: string,
+  updatedAt: string,
+): Promise<boolean> {
+  if (!tableName || !appId) {
+    console.warn("demoteAppMetaStatus: missing tableName or appId, skipping");
+    return false;
+  }
+  try {
+    await docClient().send(
+      new UpdateCommand({
+        TableName: tableName,
+        Key: { appId },
+        UpdateExpression: "SET #status = :draft, updatedAt = :now",
+        ConditionExpression:
+          "attribute_exists(appId) AND (attribute_not_exists(#status) OR #status <> :published)",
+        ExpressionAttributeNames: { "#status": "status" },
+        ExpressionAttributeValues: {
+          ":draft": "DRAFT",
+          ":published": "PUBLISHED",
+          ":now": updatedAt,
+        },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (
+      (err as { name?: string })?.name === "ConditionalCheckFailedException"
+    ) {
+      return false;
+    }
+    console.warn("demoteAppMetaStatus: failed (eventually-consistent)", {
+      tableName,
+      appId,
+      err: String(err),
+    });
+    return false;
+  }
+}
+
+/**
  * Deletes the metadata row for an app. Other app-scoped rows (API keys,
  * components, etc.) live under different composite-string PKs and are
  * untouched — use the existing per-domain helpers for those.
