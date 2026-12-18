@@ -563,7 +563,8 @@ AWS stores (`IAM_ROLE` auth) connect through the scoped `citadel-ds-{id}` role. 
 4. For each store, the adapter's `testConnection` method is called. A store whose `crossAccountRoleArn` is in another account is skipped with its status unchanged and the reason logged
 5. On success: if previously `ERROR`, status updates to `CONNECTED` and `errorMessage` is cleared
 6. On failure: status updates to `ERROR` with the error message
-7. Each store is independent — one failure doesn't block others
+7. Each write is conditional on the row still being the one the scan read: the store exists, and its `status` and `version` are unchanged (an admin update, connect or disconnect raises `version`; the monitor's own write does not). A store deleted or changed during the probe is not written and not re-created; the run logs `statusWriteSkipped` and the next run reads the store as it is
+8. Each store is independent — one failure doesn't block others
 
 ### Testing a Tool in the Sandbox
 
@@ -781,6 +782,7 @@ All state-mutating operations use version-based optimistic locking. DynamoDB con
 |----------|----------|
 | Individual store connection failure | Status updated to ERROR, other stores unaffected |
 | Cross-account store (`crossAccountRoleArn` in another account) | Not probed, status unchanged, reason `not probed (cross-account)` in the log line, other stores unaffected |
+| Store deleted, disconnected or updated between the scan and the write | Status not written, no row re-created, `statusWriteSkipped` in the log line, other stores unaffected |
 | Adapter not found for type | Store skipped with warning log, status unchanged |
 | Credentials unavailable | Store skipped, status updated to ERROR |
 | Lambda timeout | Already-processed stores keep updated status |

@@ -45,6 +45,12 @@ export interface HealthCheckResult {
    * this is the reason (CIT-652).
    */
   notProbedReason?: string;
+  /**
+   * Set when the probe ran but its status was not written, because the store
+   * was deleted or changed after the scan (CIT-871). `newStatus` is then the
+   * scanned status, not what the probe found.
+   */
+  statusWriteSkipped?: boolean;
 }
 
 /**
@@ -85,11 +91,16 @@ type GetStoredCredentialsFn = (
   store: DataStoreItem,
 ) => Promise<Record<string, unknown> | undefined>;
 
+/**
+ * Persists a probe result. Resolves `false` when the store was deleted or
+ * changed after the scan and nothing was written (CIT-871); any other
+ * resolution counts as written.
+ */
 type UpdateStoreFn = (
   dataStoreId: string,
   newStatus: string,
   errorMessage: string | null,
-) => Promise<void>;
+) => Promise<void | boolean>;
 
 // --- Permission error detection ---
 
@@ -196,6 +207,37 @@ export async function processHealthChecks(
             ? JSON.parse(store.config)
             : store.config;
 
+        // Writes the probe result. When the store was deleted or changed after
+        // the scan the write is skipped and the result keeps the scanned status.
+        const persist = async (
+          newStatus: string,
+          errorMessage: string | null,
+        ): Promise<HealthCheckResult> => {
+          const written =
+            (await updateStoreFn(
+              store.dataStoreId,
+              newStatus,
+              errorMessage,
+            )) !== false;
+          const result: HealthCheckResult = written
+            ? {
+                dataStoreId: store.dataStoreId,
+                orgId: store.orgId,
+                previousStatus,
+                newStatus,
+                ...(errorMessage ? { errorMessage } : {}),
+              }
+            : {
+                dataStoreId: store.dataStoreId,
+                orgId: store.orgId,
+                previousStatus,
+                newStatus: previousStatus,
+                statusWriteSkipped: true,
+              };
+          logHealthCheckResult(result);
+          return result;
+        };
+
         try {
           const adapter = getAdapterFn(store);
 
@@ -257,23 +299,9 @@ export async function processHealthChecks(
           const testResult = await adapter.testConnection(config, probeCreds);
 
           if (testResult.success) {
-            // Connection healthy
-            if (previousStatus === "ERROR") {
-              // Recovery: ERROR → CONNECTED, clear errorMessage (Req 6.4)
-              await updateStoreFn(store.dataStoreId, "CONNECTED", null);
-            } else {
-              // Already CONNECTED — ensure errorMessage is cleared (idempotent)
-              await updateStoreFn(store.dataStoreId, "CONNECTED", null);
-            }
-
-            const result: HealthCheckResult = {
-              dataStoreId: store.dataStoreId,
-              orgId: store.orgId,
-              previousStatus,
-              newStatus: "CONNECTED",
-            };
-            logHealthCheckResult(result);
-            return result;
+            // Connection healthy. From ERROR this is a recovery (Req 6.4); from
+            // CONNECTED the write is idempotent and clears errorMessage.
+            return await persist("CONNECTED", null);
           } else {
             // Connection failed — check if it's a permission error
             if (isPermissionError(testResult)) {
@@ -289,17 +317,7 @@ export async function processHealthChecks(
             }
 
             // Genuine connectivity failure (Req 6.3)
-            await updateStoreFn(store.dataStoreId, "ERROR", testResult.message);
-
-            const result: HealthCheckResult = {
-              dataStoreId: store.dataStoreId,
-              orgId: store.orgId,
-              previousStatus,
-              newStatus: "ERROR",
-              errorMessage: testResult.message,
-            };
-            logHealthCheckResult(result);
-            return result;
+            return await persist("ERROR", testResult.message);
           }
         } catch (error: unknown) {
           // Check if the exception is a permission error
@@ -319,17 +337,7 @@ export async function processHealthChecks(
           const errorMessage =
             (error instanceof Error ? error.message : "") ||
             "Unknown error during health check";
-          await updateStoreFn(store.dataStoreId, "ERROR", errorMessage);
-
-          const result: HealthCheckResult = {
-            dataStoreId: store.dataStoreId,
-            orgId: store.orgId,
-            previousStatus,
-            newStatus: "ERROR",
-            errorMessage,
-          };
-          logHealthCheckResult(result);
-          return result;
+          return await persist("ERROR", errorMessage);
         }
       }),
     );
@@ -349,8 +357,9 @@ export async function processHealthChecks(
 // --- Structured logging (Req 10.5) ---
 
 function logHealthCheckResult(result: HealthCheckResult): void {
-  const level =
-    result.newStatus === "ERROR"
+  const level = result.statusWriteSkipped
+    ? "INFO"
+    : result.newStatus === "ERROR"
       ? "WARN"
       : result.notProbedReason
         ? "INFO"
@@ -368,6 +377,13 @@ function logHealthCheckResult(result: HealthCheckResult): void {
       newStatus: result.newStatus,
       errorMessage: result.errorMessage || null,
       notProbedReason: result.notProbedReason,
+      ...(result.statusWriteSkipped
+        ? {
+            statusWriteSkipped: true,
+            message:
+              "Store deleted or changed since the scan; status not written",
+          }
+        : {}),
       timestamp: new Date().toISOString(),
     }),
   );
@@ -409,11 +425,19 @@ export async function handler(
     return;
   }
 
-  // 2. Process health checks using the core logic
+  // 2. Process health checks using the core logic. Each write is conditional
+  // on the row still being the one the scan read (CIT-871).
+  const scanned = new Map(stores.map((s) => [s.dataStoreId, s]));
   const results = await processHealthChecks(
     stores,
     (store) => getAdapterFromRegistry(store.type),
-    updateStoreInDynamo,
+    (dataStoreId, newStatus, errorMessage) =>
+      updateStoreInDynamo(
+        dataStoreId,
+        newStatus,
+        errorMessage,
+        scanned.get(dataStoreId),
+      ),
     BATCH_SIZE,
     readStoredCredentials,
     platformAccountId,
@@ -427,10 +451,18 @@ export async function handler(
       message: "Health check run complete",
       totalChecked: probed.length,
       notProbed: results.length - probed.length,
-      healthy: probed.filter((r) => r.newStatus === "CONNECTED").length,
-      unhealthy: probed.filter((r) => r.newStatus === "ERROR").length,
+      statusWriteSkipped: results.filter((r) => r.statusWriteSkipped).length,
+      healthy: probed.filter(
+        (r) => !r.statusWriteSkipped && r.newStatus === "CONNECTED",
+      ).length,
+      unhealthy: probed.filter(
+        (r) => !r.statusWriteSkipped && r.newStatus === "ERROR",
+      ).length,
       recovered: probed.filter(
-        (r) => r.previousStatus === "ERROR" && r.newStatus === "CONNECTED",
+        (r) =>
+          !r.statusWriteSkipped &&
+          r.previousStatus === "ERROR" &&
+          r.newStatus === "CONNECTED",
       ).length,
       timestamp: new Date().toISOString(),
     }),
@@ -475,39 +507,67 @@ async function fetchCheckableStores(): Promise<DataStoreItem[]> {
   return (result.Items || []) as DataStoreItem[];
 }
 
+/**
+ * Writes a probe result, only if the row still exists and is the one the scan
+ * read: same status and same `version`. Every admin write (update, connect,
+ * disconnect) bumps `version`; the monitor's own writes do not, so a second
+ * run changes only the status. A row without a `version` is matched by its
+ * absence. Resolves `false`, writing nothing, when the condition fails
+ * (CIT-871). Without a condition an UpdateItem re-creates a deleted store as a
+ * row of dataStoreId, status and updatedAt. `attribute_exists(dataStoreId)`
+ * states that intent; the status clause alone also fails on a missing row.
+ */
 async function updateStoreInDynamo(
   dataStoreId: string,
   newStatus: string,
   errorMessage: string | null,
-): Promise<void> {
-  if (errorMessage) {
+  scannedStore: DataStoreItem | undefined,
+): Promise<boolean> {
+  // A store the scan did not return has no row to match: write nothing.
+  if (!scannedStore) return false;
+
+  const scannedVersion = scannedStore.version;
+  const versionCondition =
+    typeof scannedVersion === "number"
+      ? "#version = :scannedVersion"
+      : "attribute_not_exists(#version)";
+  const condition = {
+    ConditionExpression: `attribute_exists(dataStoreId) AND #status = :scannedStatus AND ${versionCondition}`,
+    ExpressionAttributeNames: { "#status": "status", "#version": "version" },
+    ExpressionAttributeValues: {
+      ":scannedStatus": scannedStore.status,
+      ...(typeof scannedVersion === "number"
+        ? { ":scannedVersion": scannedVersion }
+        : {}),
+    },
+  };
+
+  try {
     await dynamodb.send(
       new UpdateCommand({
         TableName: DATASTORES_TABLE,
         Key: { dataStoreId },
-        UpdateExpression:
-          "SET #status = :status, errorMessage = :errorMessage, updatedAt = :now",
-        ExpressionAttributeNames: { "#status": "status" },
+        UpdateExpression: errorMessage
+          ? "SET #status = :status, errorMessage = :errorMessage, updatedAt = :now"
+          : "SET #status = :status, updatedAt = :now REMOVE errorMessage",
+        ConditionExpression: condition.ConditionExpression,
+        ExpressionAttributeNames: condition.ExpressionAttributeNames,
         ExpressionAttributeValues: {
+          ...condition.ExpressionAttributeValues,
           ":status": newStatus,
-          ":errorMessage": errorMessage,
           ":now": new Date().toISOString(),
+          ...(errorMessage ? { ":errorMessage": errorMessage } : {}),
         },
       }),
     );
-  } else {
-    await dynamodb.send(
-      new UpdateCommand({
-        TableName: DATASTORES_TABLE,
-        Key: { dataStoreId },
-        UpdateExpression:
-          "SET #status = :status, updatedAt = :now REMOVE errorMessage",
-        ExpressionAttributeNames: { "#status": "status" },
-        ExpressionAttributeValues: {
-          ":status": newStatus,
-          ":now": new Date().toISOString(),
-        },
-      }),
-    );
+    return true;
+  } catch (error: unknown) {
+    if (
+      error instanceof Error &&
+      error.name === "ConditionalCheckFailedException"
+    ) {
+      return false;
+    }
+    throw error;
   }
 }
