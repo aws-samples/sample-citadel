@@ -39,6 +39,12 @@ new process. ``lambda_handler`` stays as the name the
 function configuration points at, and refuses: if a deploy ever starts the
 runtime's own loop instead of the bootstrap, every run fails loudly with
 ``AgentRunnerNotIsolated`` rather than silently bringing the shared process back.
+
+Nothing outlives its run (CIT-867). ``index`` is imported in each new process
+after the event has arrived, so its stray-process baseline holds anything an
+earlier run left behind, and the sweep spares it. ``handle_event`` therefore
+ends by killing every descendant of the process (``index.kill_descendants``),
+in bounded passes, before the answer is posted and the process exits.
 """
 from __future__ import annotations
 
@@ -278,7 +284,9 @@ def _spawn_agent_child(argv, runner_input, child_env, *, timeout, cwd=None):
     * The child runs in a new session, and its process group is SIGKILLed in
       ``finally`` on every exit path (normal exit, timeout, error), so a
       daemonised grandchild cannot outlive the invocation and linger in the
-      warm execution environment into the next one.
+      warm execution environment into the next one. Then every descendant of
+      this process is killed in bounded passes (``index.kill_descendants``),
+      which catches a grandchild that left the group with ``setsid()``.
     * A timeout kills the child, drains its pipes and re-raises
       ``subprocess.TimeoutExpired``.
     * ``cwd`` is the child's working directory (the per-invocation private
@@ -306,7 +314,8 @@ def _spawn_agent_child(argv, runner_input, child_env, *, timeout, cwd=None):
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     finally:
         _kill_process_group(proc.pid)
-        worker.sweep_stray_processes()  # setsid() escapees are outside the group kill
+        worker.kill_descendants()  # setsid() escapees are outside the group kill (CIT-867)
+        worker.sweep_stray_processes()  # whatever else of this uid is not in the init baseline
 
 
 def _effective_timeout(requested: int, context) -> int:
@@ -373,6 +382,10 @@ def handle_event(event, context):
     try:
         return _run(run, context, worker)
     finally:
+        # Nothing of this run may outlive this process (CIT-867): the next
+        # process takes its stray-process baseline after its event has arrived,
+        # and would spare a leftover.
+        worker.kill_descendants()
         worker._end_invocation_dir()
 
 

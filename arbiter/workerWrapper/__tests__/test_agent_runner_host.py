@@ -465,6 +465,42 @@ class TestSpawnProcessGroup:
         assert calls[calls.index('popen') - 1] == 'sweep'
         assert calls[-1] == 'sweep'
 
+    def test_spawn_kills_every_descendant_after_the_group_kill_and_before_the_last_sweep(self, host):
+        import index
+        calls = []
+        proc = _mock_proc(pid=4747)
+        with patch.object(index, 'kill_descendants',
+                          side_effect=lambda **kw: calls.append('descendants') or 0), \
+             patch.object(index, 'sweep_stray_processes',
+                          side_effect=lambda **kw: calls.append('sweep') or 0), \
+             patch('subprocess.Popen', return_value=proc), \
+             patch('os.killpg', side_effect=lambda *a: calls.append('killpg')):
+            host._spawn_agent_child([sys.executable, '-c', 'pass'], '', dict(os.environ), timeout=20)
+        assert calls == ['sweep', 'killpg', 'descendants', 'sweep']
+
+    def test_handle_event_kills_every_descendant_before_it_returns(self, host):
+        import index
+        events = []
+        proc = _mock_proc(pid=4848)
+        with patch.object(index, 'kill_descendants',
+                          side_effect=lambda **kw: events.append('descendants') or 0), \
+             patch.object(index, '_end_invocation_dir',
+                          side_effect=lambda: events.append('end_dir')), \
+             patch('subprocess.Popen', return_value=proc), patch('os.killpg'):
+            host.handle_event(_event(), None)
+        # the last two steps: descendants first, then the private directory
+        assert events[-2:] == ['descendants', 'end_dir']
+
+    def test_handle_event_kills_every_descendant_when_the_run_raises(self, host):
+        import index
+        proc = _mock_proc(pid=4949)
+        proc.communicate.side_effect = RuntimeError('boom')
+        with patch.object(index, 'kill_descendants', return_value=0) as kill, \
+             patch('subprocess.Popen', return_value=proc), patch('os.killpg'):
+            with pytest.raises(RuntimeError):
+                host.handle_event(_event(), None)
+        assert kill.call_count >= 1
+
     @pytest.mark.skipif(not sys.platform.startswith('linux'), reason='needs POSIX sessions')
     def test_real_daemonised_grandchild_does_not_survive(self, host, tmp_path):
         pidfile = tmp_path / 'grandchild.pid'
