@@ -2380,6 +2380,26 @@ def _build_agent_runner_payload(request, scoped_credentials, extra_env, credenti
     return body
 
 
+def _count_agent_runner_failure(kind: str) -> None:
+    """Count one run that the agent runner function itself failed (CIT-872).
+
+    ``kind`` is ``unavailable`` (the invoke raised, for example on a throttle),
+    ``function_error`` or ``bad_response``. It goes in the log line only: the
+    metric has no dimension, so one alarm covers all three. Neither line holds
+    the payload, the answer or an exception text. Never raises: a telemetry
+    failure must not change the error the run fails with.
+    """
+    try:
+        print(json.dumps({'level': 'ERROR', 'component': 'WorkerWrapper',
+                          'action': 'agent_runner_failed', 'kind': kind,
+                          'metric': emf_metrics.METRIC_AGENT_RUNNER_FAILED}))
+        emf_metrics.emit_count(emf_metrics.METRIC_AGENT_RUNNER_FAILED, 1)
+    except Exception as exc:  # noqa: BLE001 — telemetry must never raise
+        print(json.dumps({'level': 'WARN', 'component': 'WorkerWrapper',
+                          'action': 'agent_runner_failed_metric_error',
+                          'error': type(exc).__name__}))
+
+
 def _invoke_agent_runner(payload: bytes) -> dict:
     """Invoke the agent runner function once and return its parsed result.
 
@@ -2396,6 +2416,7 @@ def _invoke_agent_runner(payload: bytes) -> dict:
     except Exception as exc:  # noqa: BLE001 — any transport failure fails the run
         print(json.dumps({'level': 'ERROR', 'component': 'WorkerWrapper',
                           'action': 'agent_runner_invoke_failed', 'error': type(exc).__name__}))
+        _count_agent_runner_failure('unavailable')
         raise AgentExecutionError(
             'AgentRunnerUnavailable',
             f'agent runner function could not be invoked ({type(exc).__name__})',
@@ -2403,6 +2424,7 @@ def _invoke_agent_runner(payload: bytes) -> dict:
     try:
         body = json.loads(raw)
     except (TypeError, ValueError):
+        _count_agent_runner_failure('bad_response')
         raise AgentExecutionError(
             'AgentRunnerBadResponse', 'agent runner function returned a body that is not JSON',
         ) from None
@@ -2411,6 +2433,7 @@ def _invoke_agent_runner(payload: bytes) -> dict:
         error_message = body.get('errorMessage') if isinstance(body, dict) else None
         print(json.dumps({'level': 'ERROR', 'component': 'WorkerWrapper',
                           'action': 'agent_runner_function_error', 'errorType': error_type}))
+        _count_agent_runner_failure('function_error')
         raise AgentExecutionError(
             'AgentRunnerError',
             f'agent runner function failed: {error_type}: {str(error_message)[:300]}',
@@ -2432,6 +2455,7 @@ def _validate_agent_runner_result(result) -> None:
         and (result.get('outbox') is None or isinstance(result.get('outbox'), str))
     )
     if not ok:
+        _count_agent_runner_failure('bad_response')
         raise AgentExecutionError(
             'AgentRunnerBadResponse', 'agent runner function returned an unexpected response shape',
         )
@@ -2446,6 +2470,7 @@ def _store_runner_outbox(path: str, encoded: str) -> None:
         with open(path, 'wb') as fh:
             fh.write(data)
     except ValueError:
+        _count_agent_runner_failure('bad_response')
         raise AgentExecutionError(
             'AgentRunnerBadResponse', 'agent runner function returned an outbox that is not base64',
         ) from None

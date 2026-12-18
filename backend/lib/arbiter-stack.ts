@@ -3729,29 +3729,44 @@ export class ArbiterStack extends cdk.Stack {
       }),
     );
 
-    // Agent runner alarms (CIT-814). The runner is the function that runs
-    // agent code, so its own Errors and Throttles are the signal that an
-    // agent run is failing or is being refused capacity. A workflow-node run
-    // that fails here comes back to the worker as node.failed and the worker
-    // returns normally, so the worker Errors alarm above and the DLQ never see
-    // it. The worker does not retry the invoke (a retry could run the agent
-    // twice), so a throttle is a failed run, not a delayed one: one throttle
-    // in 5 minutes is enough to alarm. Same pattern as the alarm above:
-    // 5-minute period, 1 evaluation, NOT_BREACHING.
+    // Agent runner alarms (CIT-814, CIT-872). The runner is the function that
+    // runs agent code. A workflow-node run that fails inside the agent comes
+    // back to the worker as node.failed and the worker returns normally, so
+    // the worker Errors alarm above and the DLQ never see it.
+    //
+    // There is no alarm on the runner's own Errors metric. The runner's
+    // process exits after every run (CIT-852, one run per process). The fixture
+    // run on dev of 2026-12-18 counted Errors 1 per run (five runs, Errors Sum 5,
+    // every answer successful) and the alarm went to ALARM;
+    // that is an observation, no test here shows it, and the alarm below does
+    // not depend on it (decision D36, option B). The worker invokes the
+    // runner, so it counts the runs that failed (`AgentRunnerFailed`: the
+    // invoke raised, a function error, an answer that is not the version-1
+    // envelope) and the alarm reads that. The metric is an EMF line from the
+    // worker's log, so it needs no PutMetricData grant. One failure in
+    // 5 minutes is enough: the worker does not retry the invoke (a retry could
+    // run the agent twice), so a failure is a failed run, not a delayed one.
+    //
+    // The throttle alarm stays: it says why when the invoke failed because
+    // the runner was throttled, which the metric counts too. Same pattern as
+    // the alarm above: 5-minute period, 1 evaluation, NOT_BREACHING.
     operationalAlarms.push(
-      new cloudwatch.Alarm(this, "AgentRunnerErrorAlarm", {
-        alarmName: `citadel-agent-runner-errors-${props.environment}`,
-        metric: agentRunnerLambda.metricErrors({
+      new cloudwatch.Alarm(this, "AgentRunnerFailureAlarm", {
+        alarmName: `citadel-agent-runner-failures-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: "Citadel/Workflows",
+          metricName: "AgentRunnerFailed",
+          statistic: "Sum",
           period: cdk.Duration.minutes(5),
         }),
-        threshold: 3,
+        threshold: 1,
         evaluationPeriods: 1,
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
         alarmDescription: describeAlarm(
-          "Agent runner Lambda error rate exceeded threshold",
-          "citadel-agent-runner-errors",
+          "The worker counted a failed run of the agent runner function",
+          "citadel-agent-runner-failures",
         ),
       }),
       new cloudwatch.Alarm(this, "AgentRunnerThrottleAlarm", {

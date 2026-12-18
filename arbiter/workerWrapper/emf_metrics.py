@@ -18,6 +18,7 @@ import time
 try:
     from common.metrics_constants import (  # noqa: E402
         GOVERNANCE_METRIC_NAMESPACE,
+        METRIC_AGENT_RUNNER_FAILED,
         METRIC_APPROVAL_POLICY_WOULD_BLOCK,
         METRIC_CONSTITUTION_TABLE_MISMATCH,
         METRIC_GOVERNANCE_OUTBOX_REJECTED,
@@ -31,6 +32,7 @@ try:
 except ImportError:  # pragma: no cover — Lambda bundle path before common is bundled
     METRIC_NAMESPACE = 'Citadel/Workflows'  # type: ignore[assignment]
     METRIC_WORKER_STRAY_PROCESSES_KILLED = 'WorkerStrayProcessesKilled'  # type: ignore[assignment]
+    METRIC_AGENT_RUNNER_FAILED = 'AgentRunnerFailed'  # type: ignore[assignment]
     METRIC_GOVERNANCE_OUTBOX_REJECTED = 'GovernanceOutboxRejected'  # type: ignore[assignment]
     METRIC_UNBOUND_AGENT_CODE_REFUSED = 'UnboundAgentCodeRefused'  # type: ignore[assignment]
     METRIC_APPROVAL_POLICY_WOULD_BLOCK = 'ApprovalPolicyWouldBlock'  # type: ignore[assignment]

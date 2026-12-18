@@ -36,6 +36,11 @@ def test_unbound_agent_code_refused_metric_is_pinned():
     assert mc.METRIC_UNBOUND_AGENT_CODE_REFUSED == 'UnboundAgentCodeRefused'
 
 
+def test_agent_runner_failed_metric_is_pinned():
+    """CIT-872: the worker counts the runs the agent runner itself failed."""
+    assert mc.METRIC_AGENT_RUNNER_FAILED == 'AgentRunnerFailed'
+
+
 def test_constitution_table_mismatch_metric_is_pinned():
     """CIT-664: the shadow comparison of the parent's verdict table."""
     assert mc.GOVERNANCE_METRIC_NAMESPACE == 'Citadel/Governance'

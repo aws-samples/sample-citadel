@@ -339,29 +339,60 @@ describe("ArbiterStack — agent runner function", () => {
       return found.Properties;
     };
 
-    test.each([
-      ["citadel-agent-runner-errors-test", "Errors", 3],
-      ["citadel-agent-runner-throttles-test", "Throttles", 1],
-    ])(
-      "%s watches the runner's %s at >= %d in 5 minutes",
-      (name, metric, n) => {
-        const a = alarmNamed(name);
-        expect(a.Namespace).toBe("AWS/Lambda");
-        expect(a.MetricName).toBe(metric);
-        expect(a.Statistic).toBe("Sum");
-        expect(a.Period).toBe(300);
-        expect(a.EvaluationPeriods).toBe(1);
-        expect(a.Threshold).toBe(n);
-        expect(a.ComparisonOperator).toBe("GreaterThanOrEqualToThreshold");
-        expect(a.TreatMissingData).toBe("notBreaching");
-        expect(a.Dimensions).toEqual([
-          { Name: "FunctionName", Value: { Ref: runnerLogicalId } },
-        ]);
-      },
-    );
+    test("citadel-agent-runner-throttles-test watches the runner's Throttles at >= 1 in 5 minutes", () => {
+      const a = alarmNamed("citadel-agent-runner-throttles-test");
+      expect(a.Namespace).toBe("AWS/Lambda");
+      expect(a.MetricName).toBe("Throttles");
+      expect(a.Statistic).toBe("Sum");
+      expect(a.Period).toBe(300);
+      expect(a.EvaluationPeriods).toBe(1);
+      expect(a.Threshold).toBe(1);
+      expect(a.ComparisonOperator).toBe("GreaterThanOrEqualToThreshold");
+      expect(a.TreatMissingData).toBe("notBreaching");
+      expect(a.Dimensions).toEqual([
+        { Name: "FunctionName", Value: { Ref: runnerLogicalId } },
+      ]);
+    });
+
+    // CIT-872 (decision D36, option B). The runner's process exits after every
+    // run, so on dev the runner's Errors metric counted 1 per run and the
+    // Errors alarm was in ALARM after three runs. The worker is the invoker and
+    // counts the runs the runner failed (`AgentRunnerFailed`, an EMF line, no
+    // dimension).
+    test("citadel-agent-runner-failures-test watches the worker's AgentRunnerFailed count at >= 1 in 5 minutes", () => {
+      const a = alarmNamed("citadel-agent-runner-failures-test");
+      expect(a.Namespace).toBe("Citadel/Workflows");
+      expect(a.MetricName).toBe("AgentRunnerFailed");
+      expect(a.Statistic).toBe("Sum");
+      expect(a.Period).toBe(300);
+      expect(a.EvaluationPeriods).toBe(1);
+      expect(a.Threshold).toBe(1);
+      expect(a.ComparisonOperator).toBe("GreaterThanOrEqualToThreshold");
+      expect(a.TreatMissingData).toBe("notBreaching");
+      expect(a.Dimensions).toBeUndefined();
+    });
+
+    test("no alarm watches the runner's own Errors metric", () => {
+      const onRunnerErrors = Object.values(
+        resources("AWS::CloudWatch::Alarm"),
+      ).filter(
+        (a) =>
+          a.Properties.Namespace === "AWS/Lambda" &&
+          a.Properties.MetricName === "Errors" &&
+          JSON.stringify(a.Properties.Dimensions ?? []).includes(
+            runnerLogicalId,
+          ),
+      );
+      expect(onRunnerErrors).toEqual([]);
+      expect(
+        Object.values(resources("AWS::CloudWatch::Alarm")).some(
+          (a) => a.Properties.AlarmName === "citadel-agent-runner-errors-test",
+        ),
+      ).toBe(false);
+    });
 
     test.each([
-      ["citadel-agent-runner-errors-test", "citadel-agent-runner-errors"],
+      ["citadel-agent-runner-failures-test", "citadel-agent-runner-failures"],
       ["citadel-agent-runner-throttles-test", "citadel-agent-runner-throttles"],
     ])(
       "%s has an alarm action and a runbook link to an existing section",
@@ -395,9 +426,11 @@ describe("runner docs (CIT-814)", () => {
 
   test("the runner runbook sections say AgentRunnerUnavailable is not retried and may double-run", () => {
     const doc = read("RUNBOOKS.md");
-    const start = doc.indexOf('<a id="citadel-agent-runner-errors"></a>');
+    const start = doc.indexOf('<a id="citadel-agent-runner-failures"></a>');
     expect(start).toBeGreaterThan(-1);
-    const section = doc.slice(start, start + 4000);
+    const end = doc.indexOf('<a id="citadel-agent-runner-throttles"></a>');
+    expect(end).toBeGreaterThan(start);
+    const section = doc.slice(start, end);
     expect(section).toContain("AgentRunnerUnavailable");
     expect(section).toContain("retryableErrors");
     expect(section).toMatch(/twice|double/);
@@ -407,6 +440,33 @@ describe("runner docs (CIT-814)", () => {
     const doc = read("AGENT_PERMISSIONS.md");
     expect(doc).toContain("reserved concurrency of 10");
     expect(doc).toContain("`AgentRunnerUnavailable` is not retried");
+  });
+
+  test("RUNBOOKS.md has no section for the retired runner Errors alarm and lists the failures alarm", () => {
+    const doc = read("RUNBOOKS.md");
+    expect(doc).not.toContain("citadel-agent-runner-errors");
+    expect(doc).toContain(
+      "- [citadel-agent-runner-failures](#citadel-agent-runner-failures)",
+    );
+  });
+
+  test("the runner runbook says the Errors metric counts every run and names the metric to read", () => {
+    const doc = read("RUNBOOKS.md");
+    const start = doc.indexOf('<a id="citadel-agent-runner-failures"></a>');
+    expect(start).toBeGreaterThan(-1);
+    const end = doc.indexOf('<a id="citadel-agent-runner-throttles"></a>');
+    const section = doc.slice(start, end);
+    expect(section).toContain("AgentRunnerFailed");
+    expect(section).toContain("Runtime.ExitError");
+    expect(section).toMatch(/every run/);
+  });
+
+  test("AGENT_PERMISSIONS.md documents the reused environment, the restart cost and what the repository cannot show", () => {
+    const doc = read("AGENT_PERMISSIONS.md");
+    expect(doc).toContain("`AgentRunnerFailed`");
+    expect(doc).toMatch(/execution environment (is|may be) reused/);
+    expect(doc).toContain("Runtime.ExitError");
+    expect(doc).toMatch(/not (shown|covered|checked) by (any )?test/);
   });
 
   test("the dashboard throttle search names the worker function that exists", () => {
