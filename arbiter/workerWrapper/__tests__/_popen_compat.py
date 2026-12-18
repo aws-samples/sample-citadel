@@ -66,9 +66,10 @@ def patch_subprocess_run(return_value=None, side_effect=None, *, worker=None):
     # CIT-866: the runner's tenant is the organisation of the run's execution row.
     # These tests are about something else and run no execution table, so give
     # every run an organisation here; a test that checks the tenant patches its own.
-    tenant = patch.object(index, '_resolve_run_tenant_org_id', return_value='org-test') \
-        if hasattr(index, '_resolve_run_tenant_org_id') else patch.dict('os.environ', {})
-    with tenant, patch('subprocess.Popen', _FakePopen), patch('os.killpg'), \
+    # The patch is unconditional: if the worker's function is renamed, this fails
+    # with an AttributeError instead of silently leaving the tenant unpatched.
+    with patch.object(index, '_resolve_run_tenant_org_id', return_value='org-test'), \
+         patch('subprocess.Popen', _FakePopen), patch('os.killpg'), \
          patch.dict('os.environ', {'AGENT_RUNNER_FUNCTION': 'citadel-agent-runner-tenant-test'}), \
          patch.object(host, '_worker', return_value=index), \
          patch.object(index, '_invoke_agent_runner', side_effect=_invoke_runner):
