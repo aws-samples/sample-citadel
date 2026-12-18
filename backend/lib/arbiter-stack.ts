@@ -4397,8 +4397,9 @@ export class ArbiterStack extends cdk.Stack {
     //
     // Approval-required tool gating (finding c947aa77) adds a DISTINCT
     // dynamodb:GetItem statement below: the worker READS the pre-granted
-    // approval row (a GetItem on the sole findingId HASH key — never a Query)
-    // and WRITES the single-use consumption marker + the always-visible
+    // approval row (a GetItem on the sole findingId HASH key for a row written
+    // before CIT-869; since then a Query of one `workflow-index` partition, see
+    // the separate statement below) and WRITES the single-use consumption marker + the always-visible
     // APPROVAL finding (both conditional attribute_not_exists PutItems, already
     // covered by the PutItem statement). The read grant is kept a SEPARATE
     // statement so the write-once PutItem shape stays pinned on its own.
@@ -4534,14 +4535,36 @@ export class ArbiterStack extends cdk.Stack {
     // above — a new read grant stays its own least-privilege statement so the
     // write-once shape is pinned separately). The worker READS a pre-granted
     // approval row by its deterministic findingId (a GetItem on the sole HASH
-    // key — never a Query); the consumption marker + APPROVAL finding writes
-    // reuse the PutItem grant. No UpdateItem/DeleteItem/Query/Scan, no
-    // wildcard, no /index/* — scoped to the single ledger table ARN.
+    // key: since CIT-869 only a row written before that change has such an id);
+    // the consumption marker + APPROVAL finding writes reuse the PutItem grant.
+    // This statement has no UpdateItem/DeleteItem/Query/Scan, no wildcard, no
+    // /index/* — scoped to the single ledger table ARN. The Query for later
+    // grants is its own statement below.
     workerAgentWrapperLambda.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["dynamodb:GetItem"],
         resources: [governanceLedgerTable.tableArn],
+      }),
+    );
+    // CIT-869: every approval is a grant row of its own, so the worker finds
+    // the grants of one tuple with a Query of the `workflow-index` partition
+    // `TOOL_APPROVAL#<tuple digest>` (arbiter/governance/tool_approval.py,
+    // read_grants), plus the GetItem above for a row written before the change.
+    // The grant is a SEPARATE statement and as narrow as the others: Query only,
+    // on the one index (not the table ARN, not `index/*`), and only for the
+    // partitions the grant writer uses, through dynamodb:LeadingKeys (the index's
+    // partition key, `workflowId`), so it cannot read any other ledger row.
+    workerAgentWrapperLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:Query"],
+        resources: [`${governanceLedgerTable.tableArn}/index/workflow-index`],
+        conditions: {
+          "ForAllValues:StringLike": {
+            "dynamodb:LeadingKeys": ["TOOL_APPROVAL#*"],
+          },
+        },
       }),
     );
 

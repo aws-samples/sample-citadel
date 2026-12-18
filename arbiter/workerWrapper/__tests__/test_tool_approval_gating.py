@@ -137,6 +137,7 @@ def _idempotency():
 def _valid_grant():
     import time
     return {
+        "findingId": tool_approval.grant_finding_id(_ORG, _WFDEF, _NODE, _GATED) + ":inst-1",
         "category": tool_approval.APPROVAL_GRANT_CATEGORY,
         "orgId": _ORG, "workflowDefinitionId": _WFDEF, "nodeId": _NODE, "toolName": _GATED,
         "expiresAt": int(time.time()) + 3600, "decidedBy": "alice",
@@ -150,7 +151,7 @@ class TestGatedRefusalRealFramework:
     def test_absent_approval_refuses_payload_and_records_node_failing_sink(
         self, monkeypatch, fake_tool_result_event
     ):
-        monkeypatch.setattr(tool_approval, "read_grant", lambda *a, **k: None)
+        monkeypatch.setattr(tool_approval, "read_grants", lambda *a, **k: [])
         consume_calls = []
         monkeypatch.setattr(tool_approval, "consume", lambda *a, **k: consume_calls.append(a))
         reserve_calls = []
@@ -178,7 +179,7 @@ class TestGatedRefusalRealFramework:
     def test_valid_approval_consumed_permits_and_runs_tool(
         self, monkeypatch, fake_tool_result_event
     ):
-        monkeypatch.setattr(tool_approval, "read_grant", lambda *a, **k: _valid_grant())
+        monkeypatch.setattr(tool_approval, "read_grants", lambda *a, **k: [_valid_grant()])
         monkeypatch.setattr(tool_approval, "consume", lambda *a, **k: True)  # WON single-use
         monkeypatch.setattr(ledger, "reserve", lambda *a, **k: ledger.ReserveResult(ledger.ReserveOutcome.WON))
         monkeypatch.setattr(ledger, "finalize_success", lambda *a, **k: None)
@@ -194,7 +195,7 @@ class TestGatedRefusalRealFramework:
         assert tool_idempotency_hook.drain_governance_refusals() == []
 
     def test_already_consumed_refuses(self, monkeypatch, fake_tool_result_event):
-        monkeypatch.setattr(tool_approval, "read_grant", lambda *a, **k: _valid_grant())
+        monkeypatch.setattr(tool_approval, "read_grants", lambda *a, **k: [_valid_grant()])
         monkeypatch.setattr(tool_approval, "consume", lambda *a, **k: False)  # LOST single-use
         inner = _FakeInnerTool(_GATED, [])
         event = _FakeEvent(_GATED, "tu-3", {"x": 1}, inner)
@@ -204,13 +205,82 @@ class TestGatedRefusalRealFramework:
 
 
 # ===========================================================================
+# 1b. CIT-869: every approval is a grant of its own; the seam takes the newest
+#     unexpired, unconsumed one (the store's own contract is in
+#     test_tool_approval_grant_instances_moto.py)
+# ===========================================================================
+class TestGrantInstancesAtTheSeam:
+    @staticmethod
+    def _grant(instance, *, ago=0, valid_for=3600):
+        import time
+        g = _valid_grant()
+        g["findingId"] = tool_approval.grant_finding_id(_ORG, _WFDEF, _NODE, _GATED) + ":" + instance
+        g["timestamp"] = int(time.time()) - ago
+        g["expiresAt"] = int(time.time()) - ago + valid_for
+        return g
+
+    def test_a_consumed_newest_grant_falls_back_to_the_next_one_and_the_tool_runs(
+        self, monkeypatch, fake_tool_result_event
+    ):
+        newer, older = self._grant("new", ago=10), self._grant("old", ago=500)
+        monkeypatch.setattr(tool_approval, "read_grants", lambda *a, **k: [newer, older])
+        tried = []
+
+        def _consume(*a, **k):
+            tried.append(k["grant_finding_id"])
+            return k["grant_finding_id"] == older["findingId"]
+
+        monkeypatch.setattr(tool_approval, "consume", _consume)
+        monkeypatch.setattr(ledger, "reserve", lambda *a, **k: ledger.ReserveResult(ledger.ReserveOutcome.WON))
+        monkeypatch.setattr(ledger, "finalize_success", lambda *a, **k: None)
+
+        executed: list = []
+        event = _FakeEvent(_GATED, "tu-1", {"x": 1}, _FakeInnerTool(_GATED, executed))
+        ComposedToolHook(governance=_evaluator(), idempotency=_idempotency())._on_before_tool_call(event)
+        _drain(event.selected_tool.stream(event.tool_use, {}))
+
+        assert tried == [newer["findingId"], older["findingId"]]   # newest first
+        assert executed == [_GATED]
+        assert tool_idempotency_hook.drain_governance_refusals() == []
+
+    def test_every_valid_grant_consumed_refuses_as_already_consumed(
+        self, monkeypatch, fake_tool_result_event
+    ):
+        grants = [self._grant("a", ago=10), self._grant("b", ago=20)]
+        monkeypatch.setattr(tool_approval, "read_grants", lambda *a, **k: grants)
+        monkeypatch.setattr(tool_approval, "consume", lambda *a, **k: False)
+        executed: list = []
+        event = _FakeEvent(_GATED, "tu-1", {"x": 1}, _FakeInnerTool(_GATED, executed))
+        _evaluator().evaluate(event)
+        assert isinstance(event.selected_tool, _GovernanceDeniedTool)
+        refusals = tool_idempotency_hook.drain_governance_refusals()
+        assert refusals[0]["errorClass"] == "ApprovalRequiredError"
+        assert "already consumed" in refusals[0]["error"]
+        assert executed == []
+
+    def test_only_expired_grants_refuse_as_absent_and_nothing_is_consumed(
+        self, monkeypatch, fake_tool_result_event
+    ):
+        grants = [self._grant("a", ago=7200, valid_for=3600)]
+        monkeypatch.setattr(tool_approval, "read_grants", lambda *a, **k: grants)
+        consumed = []
+        monkeypatch.setattr(tool_approval, "consume", lambda *a, **k: consumed.append(k) or True)
+        event = _FakeEvent(_GATED, "tu-1", {"x": 1}, _FakeInnerTool(_GATED, []))
+        _evaluator().evaluate(event)
+        assert isinstance(event.selected_tool, _GovernanceDeniedTool)
+        refusals = tool_idempotency_hook.drain_governance_refusals()
+        assert "absent, expired, or malformed" in refusals[0]["error"]
+        assert consumed == []
+
+
+# ===========================================================================
 # 2. Differential RED proof: removing the gate lets the gated tool execute
 # ===========================================================================
 class TestApprovalRemovalRedProof:
     def test_gated_tool_blocked_with_gate_but_executes_without(
         self, monkeypatch, fake_tool_result_event
     ):
-        monkeypatch.setattr(tool_approval, "read_grant", lambda *a, **k: None)
+        monkeypatch.setattr(tool_approval, "read_grants", lambda *a, **k: [])
         monkeypatch.setattr(ledger, "reserve", lambda *a, **k: ledger.ReserveResult(ledger.ReserveOutcome.WON))
         monkeypatch.setattr(ledger, "finalize_success", lambda *a, **k: None)
 
@@ -237,10 +307,11 @@ class TestApprovalRemovalRedProof:
 class TestFailSafe:
     def test_malformed_grant_missing_expiry_refuses(self, monkeypatch, fake_tool_result_event):
         monkeypatch.setattr(
-            tool_approval, "read_grant",
-            lambda *a, **k: {"category": tool_approval.APPROVAL_GRANT_CATEGORY,
-                             "orgId": _ORG, "workflowDefinitionId": _WFDEF,
-                             "nodeId": _NODE, "toolName": _GATED},  # no expiresAt
+            tool_approval, "read_grants",
+            lambda *a, **k: [{"findingId": tool_approval.grant_finding_id(_ORG, _WFDEF, _NODE, _GATED),
+                              "category": tool_approval.APPROVAL_GRANT_CATEGORY,
+                              "orgId": _ORG, "workflowDefinitionId": _WFDEF,
+                              "nodeId": _NODE, "toolName": _GATED}],  # no expiresAt
         )
         consume_calls = []
         monkeypatch.setattr(tool_approval, "consume", lambda *a, **k: consume_calls.append(a))
@@ -254,7 +325,7 @@ class TestFailSafe:
     def test_unreadable_record_fails_loud_infra_refusal(self, monkeypatch, fake_tool_result_event):
         def _boom(*a, **k):
             raise tool_approval.ApprovalReadError("ledger unreadable")
-        monkeypatch.setattr(tool_approval, "read_grant", _boom)
+        monkeypatch.setattr(tool_approval, "read_grants", _boom)
         inner = _FakeInnerTool(_GATED, [])
         event = _FakeEvent(_GATED, "tu-1", {"x": 1}, inner)
         _evaluator().evaluate(event)
@@ -265,7 +336,7 @@ class TestFailSafe:
 
     def test_incomplete_context_refuses(self, monkeypatch, fake_tool_result_event):
         read_calls = []
-        monkeypatch.setattr(tool_approval, "read_grant", lambda *a, **k: read_calls.append(a))
+        monkeypatch.setattr(tool_approval, "read_grants", lambda *a, **k: read_calls.append(a))
         ev_eval = GovernanceEvaluator(
             agent_id="a", workflow_id="w", denied_tools=set(),
             approval_required_tools={_GATED},
@@ -282,7 +353,7 @@ class TestFailSafe:
         # A tool NOT in the approval-required set is never read/consumed and
         # permits straight through (byte-identical to pre-feature).
         called = []
-        monkeypatch.setattr(tool_approval, "read_grant", lambda *a, **k: called.append(a))
+        monkeypatch.setattr(tool_approval, "read_grants", lambda *a, **k: called.append(a))
         inner = _FakeInnerTool("safe_tool", [])
         event = _FakeEvent("safe_tool", "tu-1", {"x": 1}, inner)
         assert _evaluator().evaluate(event) is False
@@ -302,7 +373,7 @@ class TestFailSafe:
 #     attached via ``Agent(hooks=[...])``, per the ``BeforeToolCallEvent``
 #     contract documented at the top of ``tool_idempotency_hook.py``. No
 #     fakes, no monkeypatched strands modules. Only the approval STORE
-#     (``governance.tool_approval.read_grant``/``consume``) is monkeypatched,
+#     (``governance.tool_approval.read_grants``/``consume``) is monkeypatched,
 #     mirroring every other class in this file and the moto-backed contract
 #     test that separately covers the store itself.
 # ===========================================================================
@@ -346,7 +417,7 @@ class TestGatedRefusalGenuineRealAgent:
     def test_gated_tool_without_approval_never_executes_via_real_agent(
         self, monkeypatch,
     ):
-        monkeypatch.setattr(tool_approval, "read_grant", lambda *a, **k: None)
+        monkeypatch.setattr(tool_approval, "read_grants", lambda *a, **k: [])
         consume_calls = []
         monkeypatch.setattr(tool_approval, "consume", lambda *a, **k: consume_calls.append(a))
 
@@ -370,7 +441,7 @@ class TestGatedRefusalGenuineRealAgent:
     def test_gated_tool_with_valid_approval_executes_via_real_agent(
         self, monkeypatch,
     ):
-        monkeypatch.setattr(tool_approval, "read_grant", lambda *a, **k: _valid_grant())
+        monkeypatch.setattr(tool_approval, "read_grants", lambda *a, **k: [_valid_grant()])
         consumed_calls = []
 
         def _consume(*a, **k):
@@ -400,6 +471,7 @@ class TestValidity:
     def _grant(self, **over):
         import time
         g = {
+            "findingId": tool_approval.grant_finding_id(_ORG, _WFDEF, _NODE, _GATED),
             "category": tool_approval.APPROVAL_GRANT_CATEGORY,
             "orgId": _ORG, "workflowDefinitionId": _WFDEF, "nodeId": _NODE, "toolName": _GATED,
             "expiresAt": int(time.time()) + 3600,

@@ -649,39 +649,32 @@ class GovernanceEvaluator:
                 "approval_required_context_incomplete", infra=False,
             )
 
+        # Every approval is a grant of its own (CIT-869): take the newest
+        # unexpired, unconsumed grant of the tuple and consume it. A grant that
+        # expired or was used is never taken again; a later approval is a new one.
         try:
-            grant = tool_approval.read_grant(
-                self._org_id, self._workflow_definition_id, self._node_id, tool_name,
-            )
-        except tool_approval.ApprovalReadError as exc:
-            return _refuse(exc, "approval_unreadable", infra=True)
-
-        if not tool_approval.grant_is_valid(
-            grant, self._org_id, self._workflow_definition_id, self._node_id, tool_name,
-        ):
-            return _refuse(
-                tool_approval.ApprovalRequiredError(
-                    f"no valid approval for tool {tool_name!r} "
-                    "(absent, expired, or malformed)"
-                ),
-                "approval_required_absent", infra=False,
-            )
-
-        try:
-            won = tool_approval.consume(
+            outcome = tool_approval.claim_grant(
                 self._org_id, self._workflow_definition_id, self._node_id, tool_name,
                 self._execution_id,
             )
         except tool_approval.ApprovalReadError as exc:
             return _refuse(exc, "approval_unreadable", infra=True)
 
-        if not won:
+        if outcome.grant_finding_id is None:
+            if outcome.valid_seen:
+                return _refuse(
+                    tool_approval.ApprovalRequiredError(
+                        f"approval for tool {tool_name!r} already consumed "
+                        "(single-use exhausted)"
+                    ),
+                    "approval_required_already_consumed", infra=False,
+                )
             return _refuse(
                 tool_approval.ApprovalRequiredError(
-                    f"approval for tool {tool_name!r} already consumed "
-                    "(single-use exhausted)"
+                    f"no valid approval for tool {tool_name!r} "
+                    "(absent, expired, or malformed)"
                 ),
-                "approval_required_already_consumed", infra=False,
+                "approval_required_absent", infra=False,
             )
 
         # PERMIT: valid approval consumed by this execution. Write the visible

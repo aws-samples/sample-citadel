@@ -2871,9 +2871,10 @@ input DecideToolApprovalInput {
   justification: String
 }
 
-# The result of a granted single-use tool approval. findingId is the
-# deterministic GOVERNANCE_LEDGER_TABLE row id; expiresAt is the APPLICATION
-# validity epoch (NOT the audit retention ttl); decidedBy is server-derived.
+# The result of a granted single-use tool approval. findingId is the id of the
+# GOVERNANCE_LEDGER_TABLE row this approval stored (every approval stores a row of
+# its own, CIT-869); expiresAt is the APPLICATION validity epoch of that row (NOT
+# the audit retention ttl); decidedBy is server-derived.
 type ToolApprovalGrant {
   findingId: ID!
   expiresAt: Int!
