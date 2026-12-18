@@ -4,8 +4,9 @@
  * AWS WAF cannot be associated with API Gateway HTTP APIs, so the per-app
  * APIs that app-publish-handler provisions are protected by route-level
  * throttling instead. GatewayStack sets the two environment variables below on
- * the publish handler; the handler applies the result when it creates the
- * stage. Both stacks and handler read the same constants.
+ * the publish handler; the handler applies the result to the stage default
+ * when it creates the stage and to the route once the route exists. Both
+ * stacks and handler read the same constants.
  *
  * Limits are per API stage and route (not per client): they cap what one
  * published app can push into EventBridge and the agent workflow behind it.

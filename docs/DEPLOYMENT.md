@@ -286,7 +286,7 @@ Everything else is allowed. Each rule publishes CloudWatch metrics named `citade
 
 ### Per-app API throttling
 
-AWS WAF cannot be associated with API Gateway HTTP APIs, so the per-app APIs that `publishApp` creates are protected by route-level throttling on their one public route, `POST /invoke`. The publish handler sets the limit on the stage when it creates it: **100 requests per second, burst 200**, per app (the stage default carries the same limit, so a route added later is never unthrottled). Before this change the stage allowed 1000 per second with a burst of 5000.
+AWS WAF cannot be associated with API Gateway HTTP APIs, so the per-app APIs that `publishApp` creates are protected by route-level throttling on their one public route, `POST /invoke`. The publish handler creates the stage with the stage default set to this limit, then sets the limit on the `POST /invoke` route itself once that route exists (API Gateway refuses a stage setting for a route that does not exist yet): **100 requests per second, burst 200**, per app (the stage default carries the same limit, so a route added later is never unthrottled). Before this change the stage allowed 1000 per second with a burst of 5000.
 
 - Change the limits with the `appApiInvokeRateLimit` and `appApiInvokeBurstLimit` props of `GatewayStack` in `backend/bin/app.ts`. Both must be positive integers and the burst must be at least the rate, or synth fails.
 - The limit applies to apps published after the change. An app published earlier keeps its existing stage settings until it is unpublished and published again.

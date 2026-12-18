@@ -16,6 +16,7 @@ import {
   CreateRouteCommand,
   CreateAuthorizerCommand,
   DeleteApiCommand,
+  UpdateStageCommand,
 } from "@aws-sdk/client-apigatewayv2";
 import {
   CloudWatchLogsClient,
@@ -232,6 +233,7 @@ function setupDefaultMocks() {
   apiGwMock.on(CreateIntegrationCommand).resolves({ IntegrationId: "int-456" });
   apiGwMock.on(CreateAuthorizerCommand).resolves({ AuthorizerId: "auth-789" });
   apiGwMock.on(CreateRouteCommand).resolves({});
+  apiGwMock.on(UpdateStageCommand).resolves({});
   apiGwMock.on(DeleteApiCommand).resolves({});
 
   // Default CloudWatch Logs mock
@@ -502,7 +504,7 @@ describe("provisionApiGateway", () => {
     setupDefaultMocks();
   });
 
-  test("calls SDK commands in correct sequence: CreateApi → CreateStage → CreateIntegration → CreateAuthorizer → CreateRoute", async () => {
+  test("calls SDK commands in correct sequence: CreateApi → CreateStage → CreateIntegration → CreateAuthorizer → CreateRoute → UpdateStage", async () => {
     const callOrder: string[] = [];
 
     apiGwMock.on(CreateApiCommand).callsFake(() => {
@@ -525,6 +527,10 @@ describe("provisionApiGateway", () => {
       callOrder.push("CreateRoute");
       return {};
     });
+    apiGwMock.on(UpdateStageCommand).callsFake(() => {
+      callOrder.push("UpdateStage");
+      return {};
+    });
 
     await provisionApiGateway(
       "app-1",
@@ -540,6 +546,7 @@ describe("provisionApiGateway", () => {
       "CreateIntegration",
       "CreateAuthorizer",
       "CreateRoute",
+      "UpdateStage",
     ]);
   });
 
@@ -604,7 +611,7 @@ describe("provisionApiGateway", () => {
     expect(input.AutoDeploy).toBe(true);
   });
 
-  describe("route throttling (CIT-570)", () => {
+  describe("route throttling (CIT-570, CIT-874)", () => {
     const savedRate = process.env.APP_API_INVOKE_RATE_LIMIT;
     const savedBurst = process.env.APP_API_INVOKE_BURST_LIMIT;
 
@@ -616,16 +623,30 @@ describe("provisionApiGateway", () => {
       else process.env.APP_API_INVOKE_BURST_LIMIT = savedBurst;
     });
 
-    test("throttles POST /invoke at the route level, not only the stage default", async () => {
+    test("throttles POST /invoke at the route level with an UpdateStage after the route exists", async () => {
       delete process.env.APP_API_INVOKE_RATE_LIMIT;
       delete process.env.APP_API_INVOKE_BURST_LIMIT;
       await provisionApiGateway("app-1", "dev", "arn:auth", "bus", "us-east-1");
 
-      const input = apiGwMock.commandCalls(CreateStageCommand)[0].args[0].input;
-      expect(input.RouteSettings?.["POST /invoke"]).toEqual({
-        ThrottlingRateLimit: 100,
-        ThrottlingBurstLimit: 200,
+      const calls = apiGwMock.commandCalls(UpdateStageCommand);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].args[0].input).toEqual({
+        ApiId: "api-123",
+        StageName: "$default",
+        RouteSettings: {
+          "POST /invoke": {
+            ThrottlingRateLimit: 100,
+            ThrottlingBurstLimit: 200,
+          },
+        },
       });
+    });
+
+    test("CreateStage names no route: the route does not exist yet (the owner's publish failure)", async () => {
+      await provisionApiGateway("app-1", "dev", "arn:auth", "bus", "us-east-1");
+
+      const input = apiGwMock.commandCalls(CreateStageCommand)[0].args[0].input;
+      expect(input.RouteSettings).toBeUndefined();
     });
 
     test("the stage default carries the same limits so a future route is never unthrottled", async () => {
@@ -645,8 +666,14 @@ describe("provisionApiGateway", () => {
       process.env.APP_API_INVOKE_BURST_LIMIT = "80";
       await provisionApiGateway("app-1", "dev", "arn:auth", "bus", "us-east-1");
 
-      const input = apiGwMock.commandCalls(CreateStageCommand)[0].args[0].input;
-      expect(input.RouteSettings?.["POST /invoke"]).toEqual({
+      const stage = apiGwMock.commandCalls(CreateStageCommand)[0].args[0].input;
+      const update =
+        apiGwMock.commandCalls(UpdateStageCommand)[0].args[0].input;
+      expect(stage.DefaultRouteSettings).toEqual({
+        ThrottlingRateLimit: 40,
+        ThrottlingBurstLimit: 80,
+      });
+      expect(update.RouteSettings?.["POST /invoke"]).toEqual({
         ThrottlingRateLimit: 40,
         ThrottlingBurstLimit: 80,
       });
@@ -655,11 +682,156 @@ describe("provisionApiGateway", () => {
     test("the route key matches the route that is created", async () => {
       await provisionApiGateway("app-1", "dev", "arn:auth", "bus", "us-east-1");
 
-      const stageInput =
-        apiGwMock.commandCalls(CreateStageCommand)[0].args[0].input;
+      const updateInput =
+        apiGwMock.commandCalls(UpdateStageCommand)[0].args[0].input;
       const routeKey =
         apiGwMock.commandCalls(CreateRouteCommand)[0].args[0].input.RouteKey;
-      expect(Object.keys(stageInput.RouteSettings ?? {})).toEqual([routeKey]);
+      expect(Object.keys(updateInput.RouteSettings ?? {})).toEqual([routeKey]);
+    });
+  });
+
+  describe("against API Gateway's rule that a stage's route key names an existing route (CIT-874)", () => {
+    /**
+     * A stateful stand-in for the one rule that broke publishing: CreateStage
+     * and UpdateStage refuse a RouteSettings key that no route has yet. The
+     * per-command mocks above cannot see an order defect; this fake can.
+     */
+    interface FakeApi {
+      routes: Set<string>;
+      stage?: { routeSettings: Record<string, unknown>; defaults: unknown };
+    }
+    let apis: Map<string, FakeApi>;
+    let nextApi: number;
+    let failUpdateStageOnce: boolean;
+
+    function notFound(key: string): Error {
+      return Object.assign(
+        new Error(
+          `Unable to find Route by key ${key} within the provided RouteSettings`,
+        ),
+        { name: "NotFoundException" },
+      );
+    }
+
+    beforeEach(() => {
+      apis = new Map();
+      nextApi = 1;
+      failUpdateStageOnce = false;
+      apiGwMock.on(CreateApiCommand).callsFake(() => {
+        const id = `api-${nextApi++}`;
+        apis.set(id, { routes: new Set() });
+        return { ApiId: id };
+      });
+      apiGwMock.on(CreateRouteCommand).callsFake((input) => {
+        apis.get(input.ApiId)!.routes.add(input.RouteKey);
+        return {};
+      });
+      apiGwMock.on(CreateStageCommand).callsFake((input) => {
+        const api = apis.get(input.ApiId)!;
+        for (const key of Object.keys(input.RouteSettings ?? {})) {
+          if (!api.routes.has(key)) throw notFound(key);
+        }
+        api.stage = {
+          routeSettings: { ...(input.RouteSettings ?? {}) },
+          defaults: input.DefaultRouteSettings,
+        };
+        return {};
+      });
+      apiGwMock.on(UpdateStageCommand).callsFake((input) => {
+        const api = apis.get(input.ApiId)!;
+        if (failUpdateStageOnce) {
+          failUpdateStageOnce = false;
+          throw new Error("UpdateStage throttled");
+        }
+        for (const key of Object.keys(input.RouteSettings ?? {})) {
+          if (!api.routes.has(key)) throw notFound(key);
+        }
+        api.stage!.routeSettings = {
+          ...api.stage!.routeSettings,
+          ...(input.RouteSettings ?? {}),
+        };
+        return {};
+      });
+      apiGwMock.on(DeleteApiCommand).callsFake((input) => {
+        apis.delete(input.ApiId);
+        return {};
+      });
+    });
+
+    test("publishes: the route exists and carries its throttle in the final stage settings", async () => {
+      const result = await provisionApiGateway(
+        "app-1",
+        "dev",
+        "arn:auth",
+        "bus",
+        "us-east-1",
+      );
+
+      const api = apis.get(result.apiId)!;
+      expect(api.routes.has("POST /invoke")).toBe(true);
+      expect(api.stage?.routeSettings["POST /invoke"]).toEqual({
+        ThrottlingRateLimit: 100,
+        ThrottlingBurstLimit: 200,
+      });
+    });
+
+    test("a retry after a partial failure succeeds and leaves one API", async () => {
+      failUpdateStageOnce = true;
+      await expect(
+        provisionApiGateway("app-1", "dev", "arn:auth", "bus", "us-east-1"),
+      ).rejects.toThrow("UpdateStage throttled");
+
+      // The failed attempt rolled back: nothing of it remains.
+      expect(apis.size).toBe(0);
+      expect(apiGwMock.commandCalls(DeleteApiCommand)).toHaveLength(1);
+      expect(
+        apiGwMock.commandCalls(DeleteApiCommand)[0].args[0].input.ApiId,
+      ).toBe("api-1");
+
+      // The access log group of the first attempt already exists.
+      cwLogsMock
+        .on(CreateLogGroupCommand)
+        .rejects({ name: "ResourceAlreadyExistsException" });
+
+      const result = await provisionApiGateway(
+        "app-1",
+        "dev",
+        "arn:auth",
+        "bus",
+        "us-east-1",
+      );
+
+      expect(result.apiId).toBe("api-2");
+      expect([...apis.keys()]).toEqual(["api-2"]);
+      expect(apiGwMock.commandCalls(CreateApiCommand)).toHaveLength(2);
+      expect(apiGwMock.commandCalls(DeleteApiCommand)).toHaveLength(1);
+      expect(apis.get("api-2")!.routes.size).toBe(1);
+    });
+
+    test("every API Gateway call after CreateApi carries only the new API's id (no other app is touched)", async () => {
+      await provisionApiGateway("app-1", "dev", "arn:auth", "bus", "us-east-1");
+
+      const ids = [
+        CreateStageCommand,
+        CreateIntegrationCommand,
+        CreateAuthorizerCommand,
+        CreateRouteCommand,
+        UpdateStageCommand,
+      ].flatMap((cmd) =>
+        apiGwMock.commandCalls(cmd).map((c) => c.args[0].input.ApiId),
+      );
+      expect(ids).toHaveLength(5);
+      expect(new Set(ids)).toEqual(new Set(["api-1"]));
+    });
+
+    test("the route keeps its custom authorizer after the throttle update", async () => {
+      await provisionApiGateway("app-1", "dev", "arn:auth", "bus", "us-east-1");
+
+      const route = apiGwMock.commandCalls(CreateRouteCommand)[0].args[0].input;
+      expect(route.AuthorizationType).toBe("CUSTOM");
+      expect(route.AuthorizerId).toBe("auth-789");
+      // No call after CreateRoute rewrites the route.
+      expect(apiGwMock.commandCalls(CreateRouteCommand)).toHaveLength(1);
     });
   });
 
@@ -1064,6 +1236,34 @@ describe("publishApp", () => {
     expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
     // Should have attempted rollback
     expect(apiGwMock.commandCalls(DeleteApiCommand)).toHaveLength(1);
+  });
+
+  test("route throttle update failure (CIT-874): no key row, no status change, no key returned, API rolled back", async () => {
+    const activeApp = makeMetadata({ status: "ACTIVE", workflowIds: ["wf-1"] });
+
+    ddbMock.on(QueryCommand).resolves({
+      Items: [
+        activeApp,
+        {
+          sortId: "CONFIG#values",
+          values: { adminEmail: "admin@example.com" },
+        },
+      ],
+    });
+    ddbMock.on(PutCommand).resolves({});
+    ddbMock.on(UpdateCommand).resolves({});
+    apiGwMock.on(UpdateStageCommand).rejects(new Error("UpdateStage failed"));
+
+    await expect(
+      publishApp("app-1", "user-1", OWNER_EVENT, defaultDeps),
+    ).rejects.toThrow("UpdateStage failed");
+
+    expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+    expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+    expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+    const deletes = apiGwMock.commandCalls(DeleteApiCommand);
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0].args[0].input.ApiId).toBe("api-123");
   });
 
   test("API name uses correct naming convention in full flow", async () => {

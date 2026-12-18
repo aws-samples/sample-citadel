@@ -17,6 +17,7 @@ import {
   ApiGatewayV2Client,
   CreateApiCommand,
   CreateStageCommand,
+  UpdateStageCommand,
   CreateIntegrationCommand,
   CreateRouteCommand,
   CreateAuthorizerCommand,
@@ -410,12 +411,13 @@ export async function provisionApiGateway(
         StageName: "$default",
         AutoDeploy: true,
         StageVariables: { appId },
-        // Route-level throttling (CIT-570): AWS WAF cannot attach to an HTTP
-        // API, so this is the per-app protection for the public POST /invoke.
-        // The default carries the same limits so a route added later is never
-        // unthrottled.
+        // Throttling (CIT-570): AWS WAF cannot attach to an HTTP API, so the
+        // limits are the per-app protection for the public POST /invoke. The
+        // default carries them so a route added later is never unthrottled.
+        // The route's own settings follow in step 6: API Gateway refuses a
+        // RouteSettings key for a route that does not exist yet, and the route
+        // is created in step 5 (CIT-874).
         DefaultRouteSettings: invokeRouteSettings,
-        RouteSettings: { [INVOKE_ROUTE_KEY]: invokeRouteSettings },
         AccessLogSettings: {
           DestinationArn: logGroupArn,
           Format: ACCESS_LOG_FORMAT,
@@ -469,6 +471,16 @@ export async function provisionApiGateway(
         Target: `integrations/${integrationId}`,
         AuthorizationType: "CUSTOM",
         AuthorizerId: authorizerId,
+      }),
+    );
+
+    // Step 6: Set the route-level throttle now that POST /invoke exists
+    // (CIT-570, CIT-874). Inside the try: a failure rolls the API back.
+    await client.send(
+      new UpdateStageCommand({
+        ApiId: apiId,
+        StageName: "$default",
+        RouteSettings: { [INVOKE_ROUTE_KEY]: invokeRouteSettings },
       }),
     );
 
