@@ -567,7 +567,7 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 **First checks.**
 
 1. In the worker's log group, search for `agent_runner_failed`. Its `kind` is `unavailable` (the invoke raised), `function_error` or `bad_response`. Also search for `AgentRunnerUnavailable`, `AgentRunnerError` and `AgentRunnerBadResponse` to see which executions and nodes were hit.
-2. For `function_error`, the worker's `agent_runner_function_error` line names the error type. Read the runner's log group for the same time and look past the `Runtime.ExitError` lines that the fixture run of 2026-12-18 showed for every run.
+2. For `function_error`, the worker's `agent_runner_function_error` line names the error type. Read the runner's log group for the same time and look past the `Runtime.ExitError` lines that the fixture run of 2026-12-18 showed for every run. To tell the runs' processes apart in that log group, read `processId` on the `agent_child_finished` lines (one random value per runner process, CIT-876); `hostPid` can repeat between processes and does not tell them apart.
 3. Check whether [citadel-agent-runner-throttles](#citadel-agent-runner-throttles) fired in the same window: a throttled invoke is counted here too.
 4. A workflow-node run that fails here is reported to the step runner as `node.failed`. The worker returns normally, so [citadel-worker-errors](#citadel-worker-errors) and the worker DLQ do not show it; check [citadel-workflow-node-failure](#citadel-workflow-node-failure).
 
