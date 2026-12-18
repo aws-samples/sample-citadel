@@ -6,7 +6,8 @@ Follows the ``test_tool_call_write_paths_e2e_moto.py`` / ``deployment-contract-
 moto-audit`` precedent: REAL boto3 against moto, the REAL CDK key schema
 (PK findingId, sole key), raw low-level reads to assert stored attribute TYPES.
 This is where the store's atomic single-use, int-timestamp (finding 96d24639),
-and GetItem-not-Query lookup are proven against a real client — the seam tests
+and the GetItem lookup of a grant written before CIT-869 are proven against a real client
+(grants written since then are covered in ``test_tool_approval_grant_instances_moto.py``) — the seam tests
 in ``test_tool_approval_gating.py`` stub the store.
 """
 from __future__ import annotations
@@ -108,7 +109,7 @@ def _seed_grant(resource, *, expires_at):
 
 
 # ===========================================================================
-# 1. GetItem lookup (NOT a Query) round-trips a valid grant
+# 1. GetItem lookup of a grant written before CIT-869 round-trips a valid grant
 # ===========================================================================
 class TestGrantReadGetItem:
     def test_read_grant_getitem_and_valid(self, moto_gov):

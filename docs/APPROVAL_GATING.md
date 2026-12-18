@@ -51,15 +51,33 @@ being usable; validity is checked in application code. **These are never
 conflated** — a TTL deletion must never be the mechanism that "expires" an
 approval, and an expired approval must never delete the audit record.
 
+**Every approval is a grant of its own** (CIT-869). `decideToolApproval` stores a
+new row each time it is called, with the id `tool-approval:<tuple digest>:<random
+instance>`, and returns that row's id and the expiry it stored. An earlier grant
+of the same tuple, expired or used, never blocks a later approval; and two
+approvals within one validity window are two grants, so two runs. The worker
+takes the **newest unexpired, unconsumed** grant of the tuple. A repeated call
+(an approver who clicks twice, a client that retries) stores a second grant.
+
 **Single-use consumption** (decision f0056afe): the first execution to use a
 grant atomically **consumes** it (a conditional first-write-wins `PutItem` of a
-consumption marker keyed by the grant tuple, recording the consuming
-`executionId`). Two concurrent executions can never both consume one approval —
-the loser is refused. A consumed grant is spent; a re-run needs a fresh grant.
+consumption marker keyed by the **grant** `tool-approval-consumption:<tuple
+digest>:<instance>`, recording the consuming `executionId`). Two concurrent
+executions can never both consume one grant: the loser tries the tuple's next
+grant, and is refused when there is none. A consumed or expired grant is never
+accepted again; a re-run needs a fresh approval.
 
-`findingId` derives from the **full tuple** via SHA-256 (no prefix matching):
-any two distinct tuples produce distinct ids, so a partial match can never
-widen an approval's scope.
+The id of a grant starts with the SHA-256 of the **full tuple** (no prefix
+matching): any two distinct tuples produce distinct ids, so a partial match can
+never widen an approval's scope. The worker rejects a row whose id is not of the
+requested tuple.
+
+**Rows written before CIT-869.** A grant stored by the earlier code has the id
+`tool-approval:<tuple digest>` and its marker `tool-approval-consumption:<tuple
+digest>`. The worker still reads it (a GetItem) as one more grant of the tuple:
+it is accepted once, until it expires (at most 24 hours after it was written),
+and one that was already consumed stays consumed. There is no migration script
+and nothing rewrites those rows; they leave the table with their `ttl`.
 
 ## Node status on refusal (decision c0ca4576)
 
@@ -93,9 +111,17 @@ human can grant one and re-trigger). Either way an **always-visible
   ledger reservations (inherits the deny-before-reserve proof, finding
   027c4a89). The refusal yields an **error-status ToolResult** — it never
   raises (finding ee38af53).
-- Approvals are stored in `GOVERNANCE_LEDGER_TABLE` (sole HASH key `findingId`,
-  so a lookup is a **GetItem**, not a Query) under new categories
-  `tool-approval` (grant) and `tool-approval-consumption` (single-use marker).
+- Approvals are stored in `GOVERNANCE_LEDGER_TABLE` (sole HASH key `findingId`)
+  under the categories `tool-approval` (grant) and `tool-approval-consumption`
+  (single-use marker). The grants of one tuple share the `workflow-index`
+  partition `TOOL_APPROVAL#<tuple digest>`; the worker reads them with one
+  **Query** of that partition (newest first, grants written in the last 24
+  hours, at most 100 per call), plus a GetItem for a row of the old format. The
+  index is eventually consistent, so a grant can become usable a moment after it
+  was stored (the run is refused until then, never accepted early). The worker's
+  role may only `dynamodb:Query` the `workflow-index` ARN, and only for
+  partitions that begin `TOOL_APPROVAL#` (`dynamodb:LeadingKeys`); the
+  `decideToolApproval` resolver keeps `dynamodb:PutItem` only.
 - Granting: the `decideToolApproval` mutation, gated by the dedicated
   **`tool:approve`** permission (architect/admin only) with an **org match**.
   `decidedBy` is **server-derived** from the caller's Cognito identity — there

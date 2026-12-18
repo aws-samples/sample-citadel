@@ -2,6 +2,16 @@
  * tool-approval-grant-writer.ts — write-once GovernanceFinding row that
  * PRE-GRANTS a single-use approval for a gated tool (finding c947aa77).
  *
+ * Every approval is a grant of its own (CIT-869). The row id is the tuple's id
+ * plus a random instance (`tool-approval:<digest>:<instance>`), so a second
+ * approval of one tuple is stored even when an earlier row has expired or been
+ * used, and the expiry returned to the approver is the expiry that was stored.
+ * The worker (arbiter/governance/tool_approval.py, claim_grant) takes the
+ * newest unexpired, unconsumed grant of the tuple; its single-use marker is
+ * keyed by the grant, not by the tuple. Rows written before CIT-869 (id =
+ * `tool-approval:<digest>`) are read as one more grant of the tuple until they
+ * expire; nothing here rewrites them.
+ *
  * Sibling of release-promotion-approval-writer.ts — same
  * GOVERNANCE_LEDGER_TABLE, same key-schema-alias + dataclass dual-write
  * convention, same fail-closed write-once discipline. This is the GRANT
@@ -12,9 +22,10 @@
  * Scope (decision f0056afe): the grant is PRE-GRANTABLE per the FULL tuple
  * (orgId, workflowDefinitionId, nodeId, toolName) — NOT per execution
  * (ungrantable before dispatch) and NOT per tool (a standing bearer grant).
- * findingId is derived deterministically from that FULL tuple (same
- * digest the Python reader computes) so the reader's GetItem hits it and
- * NO prefix match can widen scope.
+ * The id of a grant starts with the digest of that FULL tuple (the same digest
+ * the Python reader computes) and its `workflowId` (the `workflow-index` GSI
+ * partition) is derived from the same digest, so the reader finds exactly the
+ * grants of the tuple and NO prefix match can widen scope.
  *
  * Validity vs retention (decision f0056afe, settled constraint): the row
  * carries TWO distinct time attributes that must NEVER be conflated:
@@ -43,7 +54,7 @@
  * requester≠approver enforcement is deferred (documented in
  * docs/APPROVAL_GATING.md), not silently assumed.
  */
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { ledgerRetentionDays } from "../../utils/ledger-retention";
@@ -79,12 +90,7 @@ export interface ToolApprovalGrantInput {
   runId?: string;
 }
 
-/**
- * Deterministic finding-id over the FULL tuple — MUST match the Python
- * reader's `grant_finding_id` (sha256 over the same canonical JSON array,
- * prefixed with "tool-approval:"). No prefix matching.
- */
-export function grantFindingId(input: {
+function scopeDigest(input: {
   orgId: string;
   workflowDefinitionId: string;
   nodeId: string;
@@ -96,13 +102,38 @@ export function grantFindingId(input: {
     input.nodeId,
     input.toolName,
   ]);
-  return (
-    "tool-approval:" + createHash("sha256").update(canonical).digest("hex")
-  );
+  return createHash("sha256").update(canonical).digest("hex");
 }
 
-function workflowIdFor(input: ToolApprovalGrantInput): string {
-  return `TOOL_APPROVAL#${input.workflowDefinitionId}#${input.nodeId}`;
+/**
+ * The tuple's own id over the FULL tuple — MUST match the Python reader's
+ * `grant_finding_id` (sha256 over the same canonical JSON array, prefixed with
+ * "tool-approval:"). It is the id of a grant written before CIT-869 and the
+ * prefix of every later grant's id (`<this>:<instance>`). No prefix matching
+ * across tuples: two distinct tuples never share it.
+ */
+export function grantFindingId(input: {
+  orgId: string;
+  workflowDefinitionId: string;
+  nodeId: string;
+  toolName: string;
+}): string {
+  return "tool-approval:" + scopeDigest(input);
+}
+
+/**
+ * The `workflowId` (the `workflow-index` GSI partition key) shared by every
+ * grant of the tuple — MUST match the Python reader's `grant_partition_id`.
+ * The worker's Query grant is limited to partitions that start with
+ * "TOOL_APPROVAL#" (backend/lib/arbiter-stack.ts).
+ */
+export function grantPartitionId(input: {
+  orgId: string;
+  workflowDefinitionId: string;
+  nodeId: string;
+  toolName: string;
+}): string {
+  return "TOOL_APPROVAL#" + scopeDigest(input);
 }
 
 function clampValidity(seconds: number | undefined): number {
@@ -114,22 +145,27 @@ function clampValidity(seconds: number | undefined): number {
     return DEFAULT_VALIDITY_SECONDS;
   }
   // Cap at 24h — an approval is a short-lived pre-authorization, never a
-  // long-lived standing grant (replay-window control).
+  // long-lived standing grant (replay-window control). The Python reader
+  // queries only the last 24 hours of grants, so this cap is part of its
+  // contract (_MAX_GRANT_VALIDITY_SECONDS in tool_approval.py).
   return Math.min(Math.floor(seconds), 24 * 3600);
 }
 
 /**
- * Writes one write-once GovernanceFinding row PRE-GRANTING a single-use
- * approval. Idempotent per (org, workflowDefinition, node, tool) — a
- * duplicate grant for the exact tuple is a benign no-op (the existing grant
- * stands). Rethrows any error other than the write-once dedupe rejection
- * (fail-closed, same standing decision as the release approval writer).
+ * Writes one new GovernanceFinding row PRE-GRANTING a single-use approval, and
+ * returns that row's id and the expiry it stored. Every call stores a new row
+ * (the id carries a random instance), so a grant that has expired or been used
+ * never blocks a later approval. The put keeps attribute_not_exists(findingId):
+ * a row is never overwritten, and an id collision (which a random instance
+ * makes practically impossible) or any other error aborts the grant
+ * (fail-closed, same standing decision as the release approval writer) instead
+ * of being reported as a stored grant.
  */
 export async function writeToolApprovalGrant(
   input: ToolApprovalGrantInput,
 ): Promise<{ findingId: string; expiresAt: number }> {
-  const findingId = grantFindingId(input);
-  const workflowId = workflowIdFor(input);
+  const findingId = `${grantFindingId(input)}:${randomUUID()}`;
+  const workflowId = grantPartitionId(input);
   // INTEGER epoch seconds for both time attributes (finding 96d24639).
   const nowSeconds = Math.floor(Date.now() / 1000);
   const expiresAt = nowSeconds + clampValidity(input.validitySeconds);
@@ -173,26 +209,14 @@ export async function writeToolApprovalGrant(
     item.runId = input.runId;
   }
 
-  try {
-    await docClient.send(
-      new PutCommand({
-        TableName: governanceLedgerTable(),
-        Item: item,
-        ConditionExpression: "attribute_not_exists(findingId)",
-      }),
-    );
-  } catch (err: unknown) {
-    if (
-      err instanceof Error &&
-      err.name === "ConditionalCheckFailedException"
-    ) {
-      // intentional-empty-catch: a grant for this exact tuple already
-      // exists — benign write-once idempotency, same discipline as
-      // release-promotion-approval-writer.ts. The existing grant stands.
-      return { findingId, expiresAt };
-    }
-    // Fail-closed: every other error aborts the grant.
-    throw err;
-  }
+  // Fail-closed: any error, including a conditional-check failure, aborts the
+  // grant. The approver is told a grant exists only when this row was stored.
+  await docClient.send(
+    new PutCommand({
+      TableName: governanceLedgerTable(),
+      Item: item,
+      ConditionExpression: "attribute_not_exists(findingId)",
+    }),
+  );
   return { findingId, expiresAt };
 }

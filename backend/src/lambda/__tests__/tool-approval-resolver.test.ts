@@ -9,8 +9,8 @@
  *   * decidedBy is SERVER-DERIVED from Cognito and can NEVER be caller-
  *     supplied — a hostile-cast `decidedBy` in the arguments is dropped and
  *     the persisted row carries the identity's userId (hostile-cast red proof);
- *   * write-once dedupe is swallowed (idempotent grant); other errors rethrow
- *     (fail-closed).
+ *   * every approval is stored as a grant of its own (CIT-869); a write error,
+ *     including a conditional-check failure, is rethrown (fail-closed).
  */
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
@@ -149,7 +149,7 @@ describe("decideToolApproval — decidedBy is server-derived (hostile-cast red p
   });
 });
 
-describe("tool-approval grant writer — write-once + id derivation", () => {
+describe("tool-approval grant writer — id derivation + fail-closed writes", () => {
   test("deterministic findingId over the FULL tuple, prefixed, no prefix collision", () => {
     const base = grantFindingId({
       orgId: "o",
@@ -176,14 +176,26 @@ describe("tool-approval grant writer — write-once + id derivation", () => {
     );
   });
 
-  test("write-once dedupe (ConditionalCheckFailedException) is swallowed, not thrown", async () => {
+  test("a conditional-check failure is not swallowed: the approver is not told a grant exists (CIT-869)", async () => {
     (extractOrgFromEvent as jest.Mock).mockResolvedValue(CALLER_ORG);
     const condErr = Object.assign(new Error("dup"), {
       name: "ConditionalCheckFailedException",
     });
     ddbMock.on(PutCommand).rejects(condErr);
-    // Idempotent: a duplicate grant for the exact tuple resolves cleanly.
-    await expect(handler(architectEvent())).resolves.toBeDefined();
+    await expect(handler(architectEvent())).rejects.toThrow(/dup/);
+  });
+
+  test("the expiry returned to the approver is the expiry of the stored grant (CIT-869)", async () => {
+    (extractOrgFromEvent as jest.Mock).mockResolvedValue(CALLER_ORG);
+    const res = (await handler(architectEvent({ validitySeconds: 600 }))) as {
+      findingId: string;
+      expiresAt: number;
+    };
+    const put = ddbMock.commandCalls(PutCommand)[0].args[0].input as {
+      Item: Record<string, unknown>;
+    };
+    expect(res.findingId).toBe(put.Item.findingId);
+    expect(res.expiresAt).toBe(put.Item.expiresAt);
   });
 
   test("a non-dedupe write error is rethrown (fail-closed)", async () => {
