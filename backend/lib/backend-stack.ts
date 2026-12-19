@@ -4594,7 +4594,15 @@ export class BackendStack extends cdk.Stack {
     // onChatter's ON_CHATTER_RESPONSE_MAPPING in projects-stack.ts —
     // registers the caller's sub so a future invalidation mutation can
     // force-close these subscriptions when membership changes.
+    //
+    // CIT-879: these two gates have no request template, so AppSync runs them
+    // as direct Lambda resolvers, and a custom response template replaces the
+    // documented default (`#if($ctx.error) $util.error(...) #end`). The
+    // authorizer denies by throwing, so the template must raise the error
+    // itself, before it registers the filter or returns a result: a gate whose
+    // resolver errored or denied delivers nothing.
     const BACKEND_SUB_RESPONSE_MAPPING = appsync.MappingTemplate.fromString(`
+#if($ctx.error) $util.error($ctx.error.message, $ctx.error.type) #end
 ${USER_SUB_INVALIDATION_FILTER_VTL}
 $util.toJson($ctx.result)`);
 

@@ -83,7 +83,7 @@ left as it is, which keeps it working.
 | # | Check | What it proves |
 |---|-------|----------------|
 | 1 | `auth` | Cognito admin-initiate-auth returns a valid ID token (user pool client configured, user exists, password correct). |
-| 2 | `subscription-negative` | Subscribing to `onConversationMessage` with a zero-UUID project triggers a refusal or completes without data — validates the project-subscription-authorizer Lambda. |
+| 2 | `subscription-negative` | Subscribing to `onConversationMessage` with a zero-UUID project, to `onWorkflowProgress` with a zero-UUID execution and to `onAppStatusChange` with a zero-UUID app triggers a refusal or completes without data for each. Validates the project and backend subscription authorizer Lambdas. A `start_ack` on any of them fails the check and names the field: that gate's denial was lost. |
 | 3 | `chat-roundtrip` | `sendMessage` + `onConversationMessage` subscription: a TURN_ACCEPTED arrives within 8 s and an agent response within 90 s — proves the intake agent, EventBridge routing, and the AppSync publish pipeline are operational. |
 | 4 | `test-tool` | `testTool` mutation succeeds — validates the governed worker tool-run path (the `lambda`-binding smoke echo fixture). |
 | 5 | `workflow-execution` | `startExecution` of the Echo Demo workflow + `onWorkflowProgress` reaches a terminal COMPLETED status with all nodes done — proves the StepRunner, node dispatch, and progress subscriptions work end to end. |

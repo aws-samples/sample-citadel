@@ -423,8 +423,9 @@ to proceed. Conditional `may be replaced` annotations do not trigger the gate.
 After an `--all` or `--backend-only` deploy (and unless `--no-verify` is passed),
 `deploy.sh` runs `npm run smoke --prefix backend`
 (`backend/scripts/smoke/deployed-smoke.mjs`) against the environment it just
-deployed: Cognito auth, the project subscription authorizer, a chat round-trip,
-a tool run, the Echo Demo workflow and the blueprint catalog. A failing check,
+deployed: Cognito auth, the subscription authorizers (project, workflow progress,
+app status), a chat round-trip, a tool run, the Echo Demo workflow and the
+blueprint catalog. A failing check,
 a timeout (`SMOKE_TIMEOUT_SECONDS`, default 600) or a missing backend stack
 output fails the run with exit 1. The stacks stay deployed; fix forward or use
 the Rollback workflow. The JSON report is written to
