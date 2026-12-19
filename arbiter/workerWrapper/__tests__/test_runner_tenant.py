@@ -348,9 +348,10 @@ def _agent_row(org='Org One'):
     }
 
 
-def _node_run(index, execution_org, agent_org='Org One', real_runner=False):
+def _node_run(index, execution_org, agent_org='Org One', real_runner=False, client=None):
     """Drive one workflow-node dispatch. With ``real_runner`` the worker's own
-    ``run_agent_in_subprocess`` runs and only the SDK client is faked."""
+    ``run_agent_in_subprocess`` runs and only the SDK client is faked; ``client``
+    lets several runs share one fake client."""
     import contextlib
 
     table = MagicMock()
@@ -361,7 +362,7 @@ def _node_run(index, execution_org, agent_org='Org One', real_runner=False):
     events = MagicMock()
     events.put_events.return_value = {'FailedEntryCount': 0}
     run = MagicMock(name='run_agent_in_subprocess', return_value='done')
-    client = _client()
+    client = client or _client()
     with contextlib.ExitStack() as stack:
         stack.enter_context(patch.object(index, 'load_config_from_dynamodb', return_value=_agent_row(agent_org)))
         stack.enter_context(patch.object(index, 'get_scoped_credentials', return_value=None))
@@ -404,11 +405,11 @@ class TestWorkflowNodePath:
 
 
 class TestSupervisorPath:
-    def _patches(self, index):
+    def _patches(self, index, agent_org='Org Two'):
         import contextlib
 
         stack = contextlib.ExitStack()
-        stack.enter_context(patch.object(index, 'load_config_from_dynamodb', return_value=_agent_row('Org Two')))
+        stack.enter_context(patch.object(index, 'load_config_from_dynamodb', return_value=_agent_row(agent_org)))
         stack.enter_context(patch.object(index, 'load_file_from_s3_into_tmp'))
         stack.enter_context(patch.object(index, 'post_task_complete'))
         stack.enter_context(patch.object(index, 'get_scoped_credentials', return_value=None))
@@ -435,6 +436,82 @@ class TestSupervisorPath:
             with pytest.raises(cg.CredentialRefusal):
                 index.process_event(event, {})
         client.invoke.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Two organisations (CIT-877, review note N2 of PR #1103)
+# ---------------------------------------------------------------------------
+
+_ORG_A = 'Org One'
+_ORG_B = 'Org Two'
+
+
+def _shared_client():
+    """One fake SDK client for several runs: every invoke gets a fresh answer."""
+    client = MagicMock(name='lambda-client')
+    client.invoke.side_effect = lambda **kw: {'Payload': io.BytesIO(json.dumps(_RESULT).encode()), 'StatusCode': 200}
+    return client
+
+
+def _drive(index, path, org, client, agent_org=None):
+    """One run of organisation ``org`` through the worker's real
+    ``run_agent_in_subprocess``, from the workflow-node or the supervisor
+    caller. ``agent_org`` is the organisation the loaded agent record carries
+    (the run's own organisation unless a test says otherwise)."""
+    agent_org = org if agent_org is None else agent_org
+    if path == 'node':
+        _node_run(index, org, agent_org=agent_org, real_runner=True, client=client)
+        return
+    with TestSupervisorPath()._patches(index, agent_org), \
+         patch.object(index, '_get_agent_runner_client', return_value=client):
+        index.process_event(dict(SUPERVISOR_EVENT, orgId=org), {})
+
+
+def _sent(call):
+    """Everything one invoke call carries, as text."""
+    return json.dumps(call.kwargs, default=lambda o: o.decode() if isinstance(o, bytes) else str(o))
+
+
+@pytest.mark.parametrize('path', ['node', 'supervisor'])
+class TestTwoOrganisations:
+    def test_two_organisations_get_two_different_tenant_ids_on_the_invoke(self, index, path):
+        client = _shared_client()
+        _drive(index, path, _ORG_A, client)
+        _drive(index, path, _ORG_B, client)
+        first, second = [c.kwargs['TenantId'] for c in client.invoke.call_args_list]
+        assert first == runner_tenant.encode_tenant_id(_ORG_A)
+        assert second == runner_tenant.encode_tenant_id(_ORG_B)
+        assert first != second
+
+    def test_one_organisations_run_never_carries_the_others_tenant(self, index, path):
+        client = _shared_client()
+        _drive(index, path, _ORG_A, client)
+        _drive(index, path, _ORG_B, client)
+        for call, other in zip(client.invoke.call_args_list, (_ORG_B, _ORG_A)):
+            sent = _sent(call)
+            assert runner_tenant.encode_tenant_id(other) not in sent
+            assert other not in sent
+
+    def test_an_earlier_run_leaves_nothing_behind_for_the_next_one(self, index, path):
+        client = _shared_client()
+        for org in (_ORG_A, _ORG_B, _ORG_A):
+            _drive(index, path, org, client)
+        assert [c.kwargs['TenantId'] for c in client.invoke.call_args_list] == [
+            runner_tenant.encode_tenant_id(org) for org in (_ORG_A, _ORG_B, _ORG_A)]
+
+    def test_a_system_agent_runs_in_the_tenant_of_each_organisation_that_runs_it(self, index, path):
+        # A seeded system agent carries the all-organisations sentinel and passes
+        # the worker's same-organisation check (allow_system). Both organisations
+        # run it; each run gets its own organisation's tenant and none gets the
+        # sentinel's, which would put every organisation into one environment.
+        from common.tenant_guard import ALL_ORGS
+
+        client = _shared_client()
+        _drive(index, path, _ORG_A, client, agent_org=ALL_ORGS)
+        _drive(index, path, _ORG_B, client, agent_org=ALL_ORGS)
+        ids = [c.kwargs['TenantId'] for c in client.invoke.call_args_list]
+        assert ids == [runner_tenant.encode_tenant_id(_ORG_A), runner_tenant.encode_tenant_id(_ORG_B)]
+        assert runner_tenant.encode_tenant_id(ALL_ORGS) not in ids
 
 
 # ---------------------------------------------------------------------------
