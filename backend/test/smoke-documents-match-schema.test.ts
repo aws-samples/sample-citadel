@@ -9,6 +9,8 @@
 import * as fs from "fs";
 import * as path from "path";
 import { buildSchema, parse, validate } from "graphql";
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { SUB_NEGATIVE_PROBES } = require("../scripts/smoke/smoke-helpers.js");
 
 const SCHEMA_PATH = path.resolve(__dirname, "../src/schema/schema.graphql");
 
@@ -71,6 +73,8 @@ describe("smoke documents match schema.graphql", () => {
     "testTool",
     "startExecution",
     "subWorkflowProgress",
+    "subNegativeWorkflowProgress",
+    "subNegativeAppStatus",
     "getExecution",
     "listBlueprints",
   ])("%s validates against the schema", (key) => {
@@ -79,5 +83,37 @@ describe("smoke documents match schema.graphql", () => {
     const parsed = parse(doc);
     const errors = validate(schema, parsed);
     expect(errors).toEqual([]);
+  });
+
+  // CIT-879: each subscription-negative probe's document is the subscription
+  // the probe names, takes the probe's variable and passes it to the field.
+  describe.each(
+    SUB_NEGATIVE_PROBES as Array<{
+      field: string;
+      document: string;
+      variable: string;
+    }>,
+  )("subscription-negative probe $field", ({ field, document, variable }) => {
+    it("has a document in the smoke script", () => {
+      expect(DOCUMENTS[document]).toBeDefined();
+    });
+
+    it("subscribes to the field it names with its variable", () => {
+      const op = parse(DOCUMENTS[document]).definitions[0];
+      if (op.kind !== "OperationDefinition")
+        throw new Error("not an operation");
+      expect(op.operation).toBe("subscription");
+      expect(op.variableDefinitions?.map((v) => v.variable.name.value)).toEqual(
+        [variable],
+      );
+      const sel = op.selectionSet.selections[0];
+      if (sel.kind !== "Field") throw new Error("not a field");
+      expect(sel.name.value).toBe(field);
+      expect(
+        sel.arguments?.map((a) =>
+          a.value.kind === "Variable" ? a.value.name.value : "",
+        ),
+      ).toEqual([variable]);
+    });
   });
 });

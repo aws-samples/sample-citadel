@@ -22,16 +22,18 @@ import { createRequire } from "node:module";
 import { WebSocket } from "ws";
 
 const require = createRequire(import.meta.url);
-const { classifyMessage, classifySubNegative, classifyWorkflowEvent, isTerminalExecution, shapeReport, withTimeout } = require("./smoke-helpers.js");
+const { classifyMessage, classifySubNegative, classifySubNegativeProbes, classifyWorkflowEvent, isTerminalExecution, shapeReport, SUB_NEGATIVE_PROBES, withTimeout, ZERO_UUID } = require("./smoke-helpers.js");
 
 // Re-export pure helpers for potential direct-ESM consumers.
-export { classifyMessage, classifySubNegative, classifyWorkflowEvent, isTerminalExecution, shapeReport, withTimeout };
+export { classifyMessage, classifySubNegative, classifySubNegativeProbes, classifyWorkflowEvent, isTerminalExecution, shapeReport, withTimeout };
 
 // ---------------------------------------------------------------------------
 // GraphQL documents — exported so tests can validate them against the schema.
 // ---------------------------------------------------------------------------
 export const DOCUMENTS = {
   subNegative: `subscription OnConvMsg($pid: ID!) { onConversationMessage(projectId: $pid) { id messageType message } }`,
+  subNegativeWorkflowProgress: `subscription OnWfProgNeg($eid: ID!) { onWorkflowProgress(executionId: $eid) { executionId eventType } }`,
+  subNegativeAppStatus: `subscription OnAppStatusNeg($aid: ID!) { onAppStatusChange(appId: $aid) { appId newStatus } }`,
   subPositive: `subscription OnConvMsg($pid: ID!) { onConversationMessage(projectId: $pid) { id messageType message agentId } }`,
   sendMessage: `mutation Send($pid: ID!, $msg: ConversationMessageInput!) {
           sendMessage(projectId: $pid, message: $msg) { id messageType }
@@ -202,47 +204,53 @@ async function runChecks() {
   const { wsUrl, host } = buildWsUrl(idToken);
 
   // ---- (2) Subscription negative ----------------------------------------
+  // One probe per gate in SUB_NEGATIVE_PROBES, each with the all-zero id that
+  // no row holds. A start_ack for any of them means the gate's denial was
+  // lost and a caller would receive the subscription (CIT-879).
   {
     const t0 = Date.now();
     try {
-      const outcome = await withTimeout(
-        new Promise((resolve, reject) => {
-          const ws = new WebSocket(wsUrl, ["graphql-ws"]);
-          const ZERO = "00000000-0000-0000-0000-000000000000";
-          ws.on("open", () => ws.send(JSON.stringify({ type: "connection_init" })));
-          ws.on("message", (raw) => {
-            const msg = JSON.parse(raw.toString());
-            if (msg.type === "connection_ack") {
-              subscribe(
-                ws,
-                DOCUMENTS.subNegative,
-                { pid: ZERO },
-                idToken,
-                host,
-              );
-            } else if (msg.type === "start_ack") {
-              ws.close();
-              resolve("start_ack");
-            } else if (msg.type === "start_error") {
-              ws.close();
-              resolve("start_error");
-            } else if (msg.type === "error") {
-              ws.close();
-              resolve("error");
-            } else if (msg.type === "connection_error") {
-              ws.close();
-              resolve("connection_error");
-            }
-          });
-          ws.on("error", () => { resolve("connection_error"); });
-        }),
-        10_000,
-        "subscription-negative",
-      ).catch((err) => {
-        if (err.message.includes("timed out")) return "timeout";
-        throw err;
-      });
-      const verdict = classifySubNegative(outcome);
+      const results = [];
+      for (const probe of SUB_NEGATIVE_PROBES) {
+        const outcome = await withTimeout(
+          new Promise((resolve) => {
+            const ws = new WebSocket(wsUrl, ["graphql-ws"]);
+            ws.on("open", () => ws.send(JSON.stringify({ type: "connection_init" })));
+            ws.on("message", (raw) => {
+              const msg = JSON.parse(raw.toString());
+              if (msg.type === "connection_ack") {
+                subscribe(
+                  ws,
+                  DOCUMENTS[probe.document],
+                  { [probe.variable]: ZERO_UUID },
+                  idToken,
+                  host,
+                );
+              } else if (msg.type === "start_ack") {
+                ws.close();
+                resolve("start_ack");
+              } else if (msg.type === "start_error") {
+                ws.close();
+                resolve("start_error");
+              } else if (msg.type === "error") {
+                ws.close();
+                resolve("error");
+              } else if (msg.type === "connection_error") {
+                ws.close();
+                resolve("connection_error");
+              }
+            });
+            ws.on("error", () => { resolve("connection_error"); });
+          }),
+          10_000,
+          `subscription-negative ${probe.field}`,
+        ).catch((err) => {
+          if (err.message.includes("timed out")) return "timeout";
+          throw err;
+        });
+        results.push({ field: probe.field, outcome });
+      }
+      const verdict = classifySubNegativeProbes(results);
       record("subscription-negative", verdict.pass, Date.now() - t0, verdict.error);
     } catch (err) {
       record("subscription-negative", false, Date.now() - t0, err.message);
