@@ -525,3 +525,166 @@ class TestPinnedConnection:
         import ssl
 
         assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname is True
+
+
+_OK_RESPONSE = b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{"ok":true}'
+_FOUND_RESPONSE = b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+
+class _RecordedNetwork:
+    """What a plain-http call did on the network, with no real socket opened.
+
+    ``dials`` holds ``(family, address)`` for every socket that was connected
+    to an address. ``name_dials`` holds ``(host, port)`` for every call of
+    ``socket.create_connection``: that is what ``http.client`` does when it
+    connects by itself, and it looks the name up again.
+    """
+
+    def __init__(self, response: bytes):
+        self.response = response
+        self.dials: list = []
+        self.name_dials: list = []
+        self.sent: list = []
+        self.timeouts: list = []
+
+
+def _record_network(monkeypatch, response: bytes = _OK_RESPONSE) -> _RecordedNetwork:
+    import io
+    import socket
+
+    net = _RecordedNetwork(response)
+
+    class RecordingSocket:
+        def __init__(self, family=None, kind=None, *args, **kwargs):
+            self.family = family
+
+        def settimeout(self, value):
+            net.timeouts.append(value)
+
+        def setsockopt(self, *args):
+            pass
+
+        def connect(self, addr):
+            net.dials.append((self.family, addr))
+
+        def sendall(self, data):
+            net.sent.append(bytes(data))
+
+        def makefile(self, *args, **kwargs):
+            return io.BytesIO(net.response)
+
+        def close(self):
+            pass
+
+    def create_connection(address, timeout=None, source_address=None, **kwargs):
+        net.name_dials.append(tuple(address))
+        sock = RecordingSocket()
+        net.timeouts.append(timeout)
+        return sock
+
+    monkeypatch.setattr(socket, "socket", RecordingSocket)
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    monkeypatch.setattr(
+        socket, "getaddrinfo",
+        lambda *a, **k: pytest.fail("the connection must not look the name up"),
+    )
+    return net
+
+
+class TestPlainHttpPinnedConnection:
+    """CIT-881: the plain-http connection dials the address that was judged.
+
+    ``http.client.HTTPConnection.connect`` dials ``(self.host, self.port)``, so
+    a connection whose ``host`` was set back to the name resolved the name a
+    second time. Each test runs the whole ``post_json_pinned`` with the default
+    plain factory and records what reached the socket layer.
+    """
+
+    def test_an_ipv4_answer_is_dialled_by_address_not_by_name(self, monkeypatch):
+        import socket
+
+        net = _record_network(monkeypatch)
+        out = eg.post_json_pinned(
+            "http://rebind.example.com/x?y=1", b'{"q": 1}', timeout=7,
+            resolver=_resolver("93.184.216.34"),
+        )
+        assert out == b'{"ok":true}'
+        assert net.dials == [(socket.AF_INET, ("93.184.216.34", 80))]
+        assert net.name_dials == []
+
+    def test_an_ipv6_answer_is_dialled_with_an_ipv6_socket(self, monkeypatch):
+        import socket
+
+        net = _record_network(monkeypatch)
+        eg.post_json_pinned(
+            "http://rebind.example.com/x", b"{}", timeout=7,
+            resolver=_resolver("2606:4700:4700::1111"),
+        )
+        assert net.dials == [(socket.AF_INET6, ("2606:4700:4700::1111", 80))]
+        assert net.name_dials == []
+
+    def test_the_host_header_and_the_path_keep_the_original_name(self, monkeypatch):
+        net = _record_network(monkeypatch)
+        eg.post_json_pinned(
+            "http://rebind.example.com/x?y=1", b'{"q": 1}', timeout=7,
+            resolver=_resolver("93.184.216.34"),
+        )
+        request = b"".join(net.sent)
+        assert request.startswith(b"POST /x?y=1 HTTP/1.1\r\nHost: rebind.example.com\r\n")
+        assert b"Content-Type: application/json" in request
+        assert request.endswith(b'{"q": 1}')
+
+    def test_a_name_that_answers_differently_the_second_time_is_never_asked_again(self, monkeypatch):
+        import socket
+
+        net = _record_network(monkeypatch)
+        answers = iter([["93.184.216.34"], ["169.254.169.254"]])
+        calls: list = []
+
+        def rebinding(host, port):
+            calls.append(host)
+            return next(answers)
+
+        eg.post_json_pinned(
+            "http://rebind.example.com/", b"{}", timeout=5, resolver=rebinding,
+        )
+        assert calls == ["rebind.example.com"]
+        assert net.dials == [(socket.AF_INET, ("93.184.216.34", 80))]
+        assert net.name_dials == []
+
+    def test_an_ip_literal_url_dials_that_address_with_the_literal_as_host(self, monkeypatch):
+        import socket
+
+        net = _record_network(monkeypatch)
+        eg.post_json_pinned("http://[2606:4700:4700::1111]/x", b"{}", timeout=5)
+        assert net.dials == [(socket.AF_INET6, ("2606:4700:4700::1111", 80))]
+        assert b"".join(net.sent).startswith(b"POST /x HTTP/1.1\r\nHost: [2606:4700:4700::1111]\r\n")
+
+    def test_the_timeout_applies_to_the_dial(self, monkeypatch):
+        net = _record_network(monkeypatch)
+        eg.post_json_pinned(
+            "http://example.com/", b"{}", timeout=7, resolver=_resolver("93.184.216.34"),
+        )
+        assert net.timeouts == [7]
+
+    def test_a_redirect_is_still_refused_and_not_followed(self, monkeypatch):
+        net = _record_network(monkeypatch, _FOUND_RESPONSE)
+        with pytest.raises(eg.EgressRefusedError) as err:
+            eg.post_json_pinned(
+                "http://example.com/", b"{}", timeout=5, resolver=_resolver("93.184.216.34"),
+            )
+        assert str(err.value) == "destination refused"
+        assert len(net.dials) == 1 and net.name_dials == []
+
+    def test_a_private_answer_opens_no_socket(self, monkeypatch):
+        net = _record_network(monkeypatch)
+        with pytest.raises(eg.EgressRefusedError):
+            eg.post_json_pinned(
+                "http://internal.example.com/", b"{}", timeout=5, resolver=_resolver("10.0.0.5"),
+            )
+        assert net.dials == [] and net.name_dials == []
+
+    def test_the_connection_keeps_the_name_for_the_host_header(self):
+        pinned = eg.Pinned(address="93.184.216.34", family=4, host="example.com", port=80)
+        conn = eg.default_connection_factory_plain(pinned, 9)
+        assert conn.host == "example.com"
