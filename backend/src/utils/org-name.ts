@@ -1,5 +1,5 @@
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
-import { SEED_SCOPE_ORG_ID } from "./seed-scope";
+import { ALL_ORGS, isReservedOrgName } from "./org-constants";
 
 /**
  * The key of the name-reservation/tombstone row for a given organisation
@@ -38,19 +38,23 @@ export interface NameReservationItem {
 }
 
 /**
- * Refuses an organisation name that reads as the all-organisations sentinel
- * (CIT-744). That value is the scope under which the seeder alone writes seed
- * releases and pointers, and a caller's `custom:organization` claim is the
- * organisation NAME, so an organisation with that name would hand its members
- * the scope. Compared after trimming, collapsing inner whitespace and ignoring
- * case, so a near-miss spelling cannot pass either; a name that merely contains
- * the words ("All Organizations Inc") is fine.
+ * Refuses an organisation name on the reserved list (CIT-744, CIT-880): the
+ * all-organisations sentinel, the scope under which the seeder alone writes
+ * seed releases, and `system`, the owner of the shared seeded records. A
+ * caller's `custom:organization` claim is the organisation NAME, so an
+ * organisation with either name would hand its members that scope. Compared
+ * after trimming, collapsing inner whitespace and ignoring case (see
+ * `isReservedOrgName`), so a near-miss spelling cannot pass either; a name
+ * that merely contains the words ("All Organizations Inc") is fine.
  */
 export function assertOrgNameNotReserved(name: string): void {
-  const normalised = name.trim().replace(/\s+/g, " ").toLowerCase();
-  if (normalised === SEED_SCOPE_ORG_ID.toLowerCase()) {
+  if (isReservedOrgName(name)) {
+    const why =
+      name.trim().replace(/\s+/g, " ").toLowerCase() === ALL_ORGS.toLowerCase()
+        ? "the all-organisations scope"
+        : "the shared system records";
     throw new Error(
-      `Organization name "${name}" is reserved for the all-organisations scope and cannot be used.`,
+      `Organization name "${name}" is reserved for ${why} and cannot be used.`,
     );
   }
 }
