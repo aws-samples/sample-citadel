@@ -24,6 +24,7 @@ import {
   deriveOrgClaim,
   deriveDisplayRole,
 } from "../pre-token-generation";
+import { RESERVED_ORG_NAMES } from "../../utils/org-constants";
 
 type HandlerEvent = Parameters<typeof handler>[0];
 
@@ -106,6 +107,20 @@ describe("pre-token-generation", () => {
       const result = await handler(event);
 
       expect(claims(result)).toEqual({ "custom:organization": "org-a" });
+    });
+
+    test("a user whose membership row names the system organisation gets no organisation claim, and it is suppressed (CIT-880)", async () => {
+      withMembership("user-123", "system");
+      const event = makeEvent({
+        request: { userAttributes: { "custom:organization": "system" } },
+      });
+
+      const result = await handler(event);
+
+      expect(claims(result)?.["custom:organization"]).toBeUndefined();
+      expect(
+        result.response?.claimsOverrideDetails?.claimsToSuppress,
+      ).toContain("custom:organization");
     });
 
     test("looks the row up by userAttributes.sub in the configured table", async () => {
@@ -357,6 +372,34 @@ describe("pre-token-generation", () => {
         deriveOrgClaim({ sub: "u", orgName: "All Organizations" }),
       ).toBeUndefined();
     });
+
+    test.each(["system", "System", "SYSTEM", " system ", "\tsystem\n"])(
+      "returns undefined for the system organisation name %j (CIT-880)",
+      (orgName) => {
+        expect(deriveOrgClaim({ sub: "u", orgName })).toBeUndefined();
+      },
+    );
+
+    test.each(["all organizations", "  ALL   ORGANIZATIONS "])(
+      "returns undefined for the sentinel spelled %j (CIT-880)",
+      (orgName) => {
+        expect(deriveOrgClaim({ sub: "u", orgName })).toBeUndefined();
+      },
+    );
+
+    test("returns undefined for every name on the one reserved list", () => {
+      expect(RESERVED_ORG_NAMES.length).toBeGreaterThan(0);
+      for (const orgName of RESERVED_ORG_NAMES) {
+        expect(deriveOrgClaim({ sub: "u", orgName })).toBeUndefined();
+      }
+    });
+
+    test.each(["systems", "System Admin", "Acme"])(
+      "still returns the ordinary name %j verbatim",
+      (orgName) => {
+        expect(deriveOrgClaim({ sub: "u", orgName })).toBe(orgName);
+      },
+    );
 
     test("returns undefined for an empty or non-string orgName", () => {
       expect(deriveOrgClaim({ sub: "u", orgName: "" })).toBeUndefined();

@@ -26,6 +26,7 @@ import {
   requireCallerOrg,
 } from "../utils/auth-event";
 import { assertRowOrg } from "../utils/row-org-access";
+import { SYSTEM_ORG } from "../utils/org-constants";
 import {
   decodeExecutionPageToken,
   encodeExecutionPageToken,
@@ -547,7 +548,7 @@ async function startExecution(
   // (PR #428, finding C17/C19). Non-system foreign-org workflows are still
   // denied for non-admins.
   const isSystemBlueprint =
-    workflow.orgId === "system" && workflow.status === "PUBLISHED";
+    workflow.orgId === SYSTEM_ORG && workflow.status === "PUBLISHED";
   if (!isSystemBlueprint) {
     await assertRowOrg(workflow as { orgId?: unknown }, event, "write");
   }

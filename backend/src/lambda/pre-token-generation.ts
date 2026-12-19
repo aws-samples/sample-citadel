@@ -56,7 +56,7 @@
  */
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
-import { isSeedScope } from "../utils/seed-scope";
+import { isReservedOrgName } from "../utils/org-constants";
 import type { PreTokenGenerationTriggerEvent } from "aws-lambda";
 
 /**
@@ -90,18 +90,20 @@ const ORG_CLAIM = "custom:organization";
 
 /**
  * Pure derivation of the `custom:organization` claim from a membership
- * row. Returns the row's `orgName` when it is a non-empty string, otherwise
- * undefined (claim omitted). Exported for direct unit testing.
+ * row. Returns the row's `orgName` when it is a non-empty string that is not a
+ * reserved organisation name, otherwise undefined (claim omitted). Exported for direct unit testing.
  */
 export function deriveOrgClaim(
   row: Record<string, unknown> | null | undefined,
 ): string | undefined {
   const orgName = row?.orgName;
-  // The all-organisations sentinel is the seeder's release scope (CIT-744):
-  // no user holds it as an organisation claim, whatever a membership row says.
+  // The reserved names (the all-organisations release scope, CIT-744, and
+  // `system`, the owner of the shared records, CIT-880) are never an
+  // organisation claim, whatever a membership row says: fail closed, no
+  // organisation. Case and whitespace variants are the same name.
   return typeof orgName === "string" &&
     orgName.length > 0 &&
-    !isSeedScope(orgName)
+    !isReservedOrgName(orgName)
     ? orgName
     : undefined;
 }
