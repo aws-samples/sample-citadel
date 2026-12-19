@@ -9,6 +9,9 @@
 const {
   classifyMessage,
   classifySubNegative,
+  classifySubNegativeProbes,
+  SUB_NEGATIVE_PROBES,
+  ZERO_UUID,
   shapeReport,
   withTimeout,
 } = require("../smoke/smoke-helpers.js");
@@ -561,5 +564,86 @@ describe("workflow execution terminal detection (fakes)", () => {
     // Should timeout since node events are progress only
     expect(result.pass).toBe(false);
     expect(result.status).toBe("timeout");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// subscription-negative probes (CIT-879)
+// ---------------------------------------------------------------------------
+describe("SUB_NEGATIVE_PROBES", () => {
+  it("names the conversation gate and the two backend gates", () => {
+    expect(
+      SUB_NEGATIVE_PROBES.map((p: { field: string }) => p.field).sort(),
+    ).toEqual([
+      "onAppStatusChange",
+      "onConversationMessage",
+      "onWorkflowProgress",
+    ]);
+  });
+
+  it("probes every field with the all-zero id, which no row holds", () => {
+    expect(ZERO_UUID).toBe("00000000-0000-0000-0000-000000000000");
+  });
+
+  it("gives each probe a distinct document key and variable name", () => {
+    const keys = SUB_NEGATIVE_PROBES.map(
+      (p: { document: string }) => p.document,
+    );
+    expect(new Set(keys).size).toBe(keys.length);
+    for (const p of SUB_NEGATIVE_PROBES) {
+      expect(p.variable).toMatch(/^[a-z]+$/);
+    }
+  });
+});
+
+describe("classifySubNegativeProbes", () => {
+  const refused = (field: string) => ({ field, outcome: "start_error" });
+  const allRefused = SUB_NEGATIVE_PROBES.map((p: { field: string }) =>
+    refused(p.field),
+  );
+
+  it("passes when every probe was refused", () => {
+    expect(classifySubNegativeProbes(allRefused)).toEqual({ pass: true });
+  });
+
+  it("fails and names the field when a gate accepted the subscription (the denial was lost)", () => {
+    const result = classifySubNegativeProbes(
+      allRefused.map((r: { field: string; outcome: string }) =>
+        r.field === "onWorkflowProgress" ? { ...r, outcome: "start_ack" } : r,
+      ),
+    );
+    expect(result.pass).toBe(false);
+    expect(result.error).toContain("onWorkflowProgress");
+    expect(result.error).not.toContain("onAppStatusChange");
+  });
+
+  it("fails when the app status gate accepted the subscription", () => {
+    const result = classifySubNegativeProbes(
+      allRefused.map((r: { field: string; outcome: string }) =>
+        r.field === "onAppStatusChange" ? { ...r, outcome: "start_ack" } : r,
+      ),
+    );
+    expect(result.pass).toBe(false);
+    expect(result.error).toContain("onAppStatusChange");
+  });
+
+  it("fails when a probe did not run, so a shortened list cannot pass", () => {
+    const result = classifySubNegativeProbes(
+      allRefused.filter(
+        (r: { field: string }) => r.field !== "onAppStatusChange",
+      ),
+    );
+    expect(result.pass).toBe(false);
+    expect(result.error).toContain("onAppStatusChange");
+  });
+
+  it("fails when a probe timed out", () => {
+    const result = classifySubNegativeProbes(
+      allRefused.map((r: { field: string; outcome: string }) =>
+        r.field === "onConversationMessage" ? { ...r, outcome: "timeout" } : r,
+      ),
+    );
+    expect(result.pass).toBe(false);
+    expect(result.error).toContain("onConversationMessage");
   });
 });

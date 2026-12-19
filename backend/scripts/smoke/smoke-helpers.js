@@ -109,6 +109,56 @@ const TERMINAL_EXECUTION_STATUSES = new Set([
   "timed_out",
 ]);
 
+/** An id that no row holds: the authoriser of every probed gate throws for it. */
+const ZERO_UUID = "00000000-0000-0000-0000-000000000000";
+
+/**
+ * The subscription gates the subscription-negative check probes with
+ * ZERO_UUID. `document` is the key of the subscription in DOCUMENTS
+ * (deployed-smoke.mjs) and `variable` its one variable.
+ *
+ * The backend gates (onWorkflowProgress, onAppStatusChange) are direct Lambda
+ * resolvers that deny by throwing, so a lost denial (CIT-879) shows as a
+ * start_ack here.
+ */
+const SUB_NEGATIVE_PROBES = [
+  { field: "onConversationMessage", document: "subNegative", variable: "pid" },
+  {
+    field: "onWorkflowProgress",
+    document: "subNegativeWorkflowProgress",
+    variable: "eid",
+  },
+  {
+    field: "onAppStatusChange",
+    document: "subNegativeAppStatus",
+    variable: "aid",
+  },
+];
+
+/**
+ * Combine the outcomes of the subscription-negative probes into one verdict.
+ * Every probe in SUB_NEGATIVE_PROBES must have an outcome and every outcome
+ * must pass classifySubNegative; each failure names its field.
+ *
+ * @param {Array<{ field: string, outcome: string }>} results
+ * @returns {{ pass: boolean, error?: string }}
+ */
+function classifySubNegativeProbes(results) {
+  const failures = [];
+  for (const probe of SUB_NEGATIVE_PROBES) {
+    const hit = results.find((r) => r.field === probe.field);
+    if (!hit) {
+      failures.push(`${probe.field}: probe did not run`);
+      continue;
+    }
+    const verdict = classifySubNegative(hit.outcome);
+    if (!verdict.pass) failures.push(`${probe.field}: ${verdict.error}`);
+  }
+  return failures.length === 0
+    ? { pass: true }
+    : { pass: false, error: failures.join("; ") };
+}
+
 /**
  * Check whether an execution status string represents a terminal state.
  *
@@ -144,9 +194,12 @@ function classifyWorkflowEvent(eventType) {
 module.exports = {
   classifyMessage,
   classifySubNegative,
+  classifySubNegativeProbes,
   classifyWorkflowEvent,
   isTerminalExecution,
   shapeReport,
+  SUB_NEGATIVE_PROBES,
   TERMINAL_EXECUTION_STATUSES,
   withTimeout,
+  ZERO_UUID,
 };
