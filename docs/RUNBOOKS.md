@@ -571,6 +571,12 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 3. Check whether [citadel-agent-runner-throttles](#citadel-agent-runner-throttles) fired in the same window: a throttled invoke is counted here too.
 4. A workflow-node run that fails here is reported to the step runner as `node.failed`. The worker returns normally, so [citadel-worker-errors](#citadel-worker-errors) and the worker DLQ do not show it; check [citadel-workflow-node-failure](#citadel-workflow-node-failure).
 
+**Before the first deploy that holds the tenant runner (CIT-866, CIT-878).** The runner has a new name and tenant isolation, and CloudFormation can only create that as a replacement of the earlier function (`FunctionName` and `TenancyConfig` both require replacement). `deploy.sh` stops at its replacement gate, before any stack is deployed, and prints `✗ Hard replacement detected` with `REPLACE → [~] AWS::Lambda::Function AgentRunner ... replace`. A step-by-step run of the command for 9cd93bf7 on 2026-12-18 stopped there, and all ten stacks stayed at 9ca0b49d. The replacement is intended: CloudFormation creates `citadel-agent-runner-tenant-<env>` and deletes the earlier function when the deploy cleans up.
+
+1. Read the gate's list in the output. The flag admits every hard replacement in the diff, not only this one, so go on only when the only hard replacement listed is `AgentRunner`. The two Lambda layer replacements that the gate prints as `benign immutable-version replace` are not gated.
+2. Run the same command again with the flag added, for example `CDK_DOCKER=docker ./deploy.sh --all --allow-deletions --allow-replacements --expect-ref <sha>`.
+3. The flag is for the first deploy that holds this change. The diff of later deploys has no runner replacement, so later deploys do not need it, and leaving it on would let an unplanned replacement through.
+
 **After a deploy that changes the runner function (CIT-866), read-only.** Run it after one fixture run, with credentials that may read Lambda and CloudWatch Logs.
 
 1. `aws lambda get-function-configuration --function-name citadel-agent-runner-tenant-<env>`: `TenancyConfig.TenantIsolationMode` is `PER_TENANT`. `aws lambda get-function-concurrency` on it: `ReservedConcurrentExecutions` is 20.
