@@ -555,8 +555,28 @@ def default_connection_factory(pinned: Pinned, timeout: float):
 
 
 def default_connection_factory_plain(pinned: Pinned, timeout: float):
+    """The plain-http twin of :func:`default_connection_factory` (CIT-881).
+
+    ``http.client.HTTPConnection.connect`` dials ``(self.host, self.port)``.
+    ``conn.host`` is set back to the name so that the ``Host`` header keeps it,
+    so the stock ``connect`` would resolve the name a second time and could
+    reach an address the guard never judged. ``connect`` is replaced to dial
+    ``pinned.address`` in the family the guard judged, and nothing else.
+    """
     conn = http.client.HTTPConnection(pinned.address, port=pinned.port, timeout=timeout)
     conn.host = pinned.host
+
+    def connect():
+        sock = socket.socket(socket.AF_INET if pinned.family == 4 else socket.AF_INET6, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(timeout)
+            sock.connect((pinned.address, pinned.port))
+        except BaseException:
+            sock.close()
+            raise
+        conn.sock = sock
+
+    conn.connect = connect
     return conn
 
 
