@@ -417,6 +417,8 @@ the `cdk diff` shows a hard replacement (a `[~] ... replace` resource line or a
 `(requires replacement)` property), it prints the lines under
 `✗ Hard replacement detected` and refuses; re-run with `--allow-replacements`
 to proceed. Conditional `may be replaced` annotations do not trigger the gate.
+The first deploy that holds the tenant runner function (CIT-866) needs the flag:
+[RUNBOOKS.md](RUNBOOKS.md#citadel-agent-runner-failures) says when to pass it.
 
 ### 6. Post-deploy smoke
 

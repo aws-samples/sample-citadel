@@ -624,4 +624,63 @@ describe("runner tenant isolation docs (CIT-866)", () => {
     expect(doc).toContain("agent_run_tenant");
     expect(doc).toContain("TenantIsolationMode");
   });
+
+  // CIT-878: the deploy of 9cd93bf7 stopped at deploy.sh's replacement gate and
+  // never reached CloudFormation. The runner function is a hard replacement
+  // (FunctionName and TenancyConfig require replacement), and no doc told the
+  // operator to pass --allow-replacements.
+  describe("the deploy that replaces the runner function (CIT-878)", () => {
+    const failures = (): string =>
+      section(
+        read("RUNBOOKS.md"),
+        '<a id="citadel-agent-runner-failures"></a>',
+        '<a id="citadel-agent-runner-throttles"></a>',
+      );
+
+    test("deploy.sh still refuses a hard replacement and names the flag the docs rely on", () => {
+      const script = fs.readFileSync(
+        path.join(__dirname, "..", "..", "deploy.sh"),
+        "utf8",
+      );
+      expect(script).toContain("Hard replacement detected");
+      expect(script).toContain("--allow-replacements) ALLOW_REPLACEMENTS=true");
+    });
+
+    test("RUNBOOKS.md names --allow-replacements and the gate's refusal for this deploy", () => {
+      const text = failures();
+      expect(text).toContain("--allow-replacements");
+      expect(text).toContain("Hard replacement detected");
+      expect(text).toContain("AgentRunner");
+    });
+
+    test("RUNBOOKS.md tells the operator to read the gate's list first, because the flag admits every hard replacement", () => {
+      const text = failures();
+      expect(text).toMatch(/every hard replacement/i);
+      expect(text).toMatch(/only (hard )?replacement[^.]*AgentRunner/i);
+    });
+
+    test("RUNBOOKS.md says the flag is for the first deploy only and the replacement is a new function name", () => {
+      const text = failures();
+      expect(text).toMatch(/first deploy/i);
+      expect(text).toMatch(/later deploys? (do not|does not|need no)/i);
+      expect(text).toContain("citadel-agent-runner-tenant-<env>");
+    });
+
+    test("RUNBOOKS.md places the flag step before the read-only after-deploy check", () => {
+      const text = failures();
+      const flag = text.indexOf("--allow-replacements");
+      const after = text.indexOf(
+        "After a deploy that changes the runner function",
+      );
+      expect(flag).toBeGreaterThan(-1);
+      expect(after).toBeGreaterThan(flag);
+    });
+
+    test("DEPLOYMENT.md points the replacement gate at the runner function entry", () => {
+      const doc = read("DEPLOYMENT.md");
+      const gate = section(doc, "Hard replacement detected", "### 6.");
+      expect(gate).toContain("--allow-replacements");
+      expect(gate).toContain("RUNBOOKS.md#citadel-agent-runner-failures");
+    });
+  });
 });
