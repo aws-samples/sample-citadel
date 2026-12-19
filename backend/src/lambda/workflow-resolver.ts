@@ -27,6 +27,7 @@ import {
   CrossOrgAccessError,
 } from "../utils/auth-event";
 import { assertRowOrg } from "../utils/row-org-access";
+import { SYSTEM_ORG } from "../utils/org-constants";
 import {
   auditCrossOrg,
   type PlatformAdminAccess,
@@ -452,7 +453,7 @@ async function listBlueprints(
     const callerOrg = await requireCallerOrg(event, "WorkflowResolver");
     items = items.filter((item) => {
       const rowOrg = typeof item.orgId === "string" ? item.orgId : undefined;
-      return rowOrg === callerOrg || rowOrg === "system";
+      return rowOrg === callerOrg || rowOrg === SYSTEM_ORG;
     });
   } else {
     auditCrossOrg(event, "workflow-resolver#listBlueprints", "read", () =>
@@ -1702,7 +1703,7 @@ export async function importBlueprint(
     const callerOrg = await extractOrgFromEvent(event);
     const bpOrg =
       typeof blueprint.orgId === "string" ? blueprint.orgId : undefined;
-    if (!callerOrg || !bpOrg || (bpOrg !== callerOrg && bpOrg !== "system")) {
+    if (!callerOrg || !bpOrg || (bpOrg !== callerOrg && bpOrg !== SYSTEM_ORG)) {
       throw new CrossOrgAccessError("Access denied");
     }
   }

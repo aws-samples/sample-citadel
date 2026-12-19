@@ -135,6 +135,23 @@ describe("organization-resolver", () => {
       expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(0);
     });
 
+    // The system organisation owns the shared seeded records. A member of an
+    // organisation with that name would hold the claim that the shared-record
+    // checks accept (CIT-880).
+    test.each(["system", "System", "SYSTEM", "  sYsTem\t"])(
+      "refuses the system organisation name %j before any DynamoDB write (CIT-880)",
+      async (name) => {
+        await expect(
+          handler(
+            makeEvent("createOrganization", { input: { name } }, adminIdentity),
+          ),
+        ).rejects.toThrow(/reserved/i);
+
+        expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
+        expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(0);
+      },
+    );
+
     test("still creates an organisation whose name only contains the words", async () => {
       const result = await handler(
         makeEvent(

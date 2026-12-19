@@ -191,6 +191,8 @@ Two sentinel values exist for platform-owned records:
 
 Neither sentinel grants write access — they are read-only visibility markers.
 
+**Both names are reserved (CIT-880).** `RESERVED_ORG_NAMES` in `backend/src/utils/org-constants.ts` is the one list: `All Organizations` and `system`. `createOrganization` and `assertOrgNameExists` refuse a name on it (`assertOrgNameNotReserved`), and the pre-token-generation trigger mints no `custom:organization` claim for a membership row whose `orgName` is on it (`deriveOrgClaim`), so a user whose organisation would be a reserved name has no organisation and every tenant check refuses them. Both checks compare after trimming, collapsing inner whitespace and ignoring case. The shared-record checks still read `system` as a record owner (`SYSTEM_ORG`), so records owned by `system` stay visible as before. A token minted before the deploy keeps its claim until it expires.
+
 ## Backfill scripts
 
 Backfill scripts in `backend/scripts/` stamp `orgId` onto legacy rows that predate per-table org tagging. Run them after schema changes that add org columns or when onboarding data from an un-tagged source.

@@ -41,7 +41,7 @@ import {
   METRIC_PLATFORM_ADMIN_WRITE_WOULD_BLOCK,
   UNIT_COUNT,
 } from "./metrics-constants";
-import { ALL_ORGS } from "./org-constants";
+import { RESERVED_ORG_NAMES } from "./org-constants";
 import {
   extractOrgFromHttpEvent,
   isAdminFromHttpEvent,
@@ -52,7 +52,7 @@ import {
  * `ALL_ORGS` sentinel and the shared "system" blueprints). They are not
  * another organisation's data, so an admin using them is not reported.
  */
-const SHARED_ORGS: ReadonlySet<string> = new Set([ALL_ORGS, "system"]);
+const SHARED_ORGS: ReadonlySet<string> = new Set(RESERVED_ORG_NAMES);
 
 /** Most organisation ids named in one log line; the count is always exact. */
 const MAX_LOGGED_ORGS = 20;

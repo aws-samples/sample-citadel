@@ -26,6 +26,7 @@ import {
   assertOrgNameNotReserved,
   type NameReservationItem,
 } from "../org-name";
+import { RESERVED_ORG_NAMES } from "../org-constants";
 
 const fakeDoc = {
   send: mockSend,
@@ -169,4 +170,43 @@ describe("the all-organisations sentinel is not an organisation name (CIT-744)",
       expect(() => assertOrgNameNotReserved(name)).toThrow(/reserved/i);
     },
   );
+});
+
+describe("the system organisation name is reserved (CIT-880)", () => {
+  test.each(["system", " System ", "SYSTEM", "sYsTeM\t", "\n system"])(
+    "assertOrgNameNotReserved refuses %j",
+    (name) => {
+      expect(() => assertOrgNameNotReserved(name)).toThrow(/reserved/i);
+    },
+  );
+
+  test.each(["systems", "System Admin", "my system", "sys tem"])(
+    "assertOrgNameNotReserved passes the ordinary name %j",
+    (name) => {
+      expect(() => assertOrgNameNotReserved(name)).not.toThrow();
+    },
+  );
+
+  test("assertOrgNameExists refuses system before any lookup, even if a legacy row exists", async () => {
+    mockSend.mockResolvedValue({
+      Item: {
+        orgId: "NAME#system",
+        itemType: "name_reservation",
+        name: "system",
+        createdAt: "2024-01-01T00:00:00Z",
+      } satisfies NameReservationItem,
+    });
+
+    await expect(
+      assertOrgNameExists(fakeDoc, "test-orgs", "system"),
+    ).rejects.toThrow(/reserved/i);
+    expect(mockSend).not.toHaveBeenCalled();
+  });
+
+  test("every name on the one list is refused", () => {
+    expect(RESERVED_ORG_NAMES.length).toBeGreaterThan(0);
+    for (const name of RESERVED_ORG_NAMES) {
+      expect(() => assertOrgNameNotReserved(name)).toThrow(/reserved/i);
+    }
+  });
 });

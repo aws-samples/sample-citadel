@@ -26,3 +26,35 @@ export const ALL_ORGS = "All Organizations";
 export function isSystemOrg(v: string | undefined): boolean {
   return v === ALL_ORGS;
 }
+
+/**
+ * The organisation that owns the shared seeded records (blueprints, eval
+ * suites, adversarial packs). Records whose `orgId` is this value are readable
+ * and runnable by every organisation; it is a record owner, never a name a
+ * user's organisation may take (CIT-880).
+ */
+export const SYSTEM_ORG = "system";
+
+/**
+ * The one list of organisation names that no organisation may take and no
+ * user's `custom:organization` claim may carry (CIT-744, CIT-880): the
+ * all-organisations release scope and the owner of the shared records. Used at
+ * create time (`assertOrgNameNotReserved`) and when the claim is derived
+ * (`deriveOrgClaim`); the shared-record checks that read these as record
+ * owners (`platform-admin-audit.ts`) use the same list.
+ */
+export const RESERVED_ORG_NAMES: readonly string[] = [ALL_ORGS, SYSTEM_ORG];
+
+/**
+ * Whether `name` reads as a reserved organisation name: compared after
+ * trimming, collapsing inner whitespace and ignoring case, so a near-miss
+ * spelling (" System ", "ALL  ORGANIZATIONS") cannot pass. A name that merely
+ * contains the words ("All Organizations Inc", "system admin") is fine. Not a
+ * string means false: the callers handle absent and malformed values
+ * themselves.
+ */
+export function isReservedOrgName(name: unknown): boolean {
+  if (typeof name !== "string") return false;
+  const normalised = name.trim().replace(/\s+/g, " ").toLowerCase();
+  return RESERVED_ORG_NAMES.some((r) => r.toLowerCase() === normalised);
+}
