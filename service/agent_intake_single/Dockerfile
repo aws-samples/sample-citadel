@@ -9,7 +9,7 @@
 # image INDEX digest (Docker-Content-Digest of the 0.13.9 manifest on ghcr.io),
 # not a single-platform child manifest, so the build resolves the uv binary
 # that matches the build platform (linux/arm64 in production and CI).
-FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc
+FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017
 COPY --from=ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d /uv /uvx /bin/
 
 WORKDIR /app
