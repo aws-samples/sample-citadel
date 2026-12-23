@@ -120,7 +120,7 @@
     "cdk-nag": "^3.1.0",
     "esbuild": "^0.28.2",
     "eslint": "^10.17.0",
-    "fast-check": "^4.11.0",
+    "fast-check": "^5.0.1",
     "globals": "^17.15.0",
     "graphql": "17.1.0",
     "jest": "^30.4.2",
