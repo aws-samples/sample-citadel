@@ -17,4 +17,4 @@ et_xmlfile==2.0.0
 pdfminer.six==20260107
 pillow==13.0.0
 pycparser==3.12
-pypdfium2==5.15.2
+pypdfium2==5.16.1
